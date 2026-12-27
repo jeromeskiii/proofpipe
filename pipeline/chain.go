@@ -6,12 +6,13 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 var placeholderRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.:-]+)\s*\}\}`)
-var encodedPlaceholderRe = regexp.MustCompile(`(?i)%7b%7b\s*([A-Za-z0-9_.:%-]+)\s*%7d%7d`)
+var encodedPlaceholderRe = regexp.MustCompile(`(?i)%7b%7b(.*?)%7d%7d`)
 
 // effectiveSteps returns the candidate's chain, treating a single Request as a
 // one-step chain.
@@ -164,44 +165,53 @@ func substituteString(s string, vars map[string]string) (string, error) {
 	if !strings.Contains(s, "{{") && !strings.Contains(strings.ToLower(s), "%7b") {
 		return s, nil
 	}
-	var missing string
-	out := placeholderRe.ReplaceAllStringFunc(s, func(m string) string {
-		name := strings.TrimSpace(placeholderRe.FindStringSubmatch(m)[1])
-		if key, ok := strings.CutPrefix(name, "urlquery:"); ok {
-			if v, found := vars[key]; found {
-				return url.QueryEscape(v)
-			}
-			missing = key
-			return m
-		}
-		if v, found := vars[name]; found {
-			return v
-		}
-		missing = name
-		return m
-	})
-	if missing != "" {
-		return "", fmt.Errorf("unresolved variable %q", missing)
+	type placeholder struct {
+		start, end int
+		expr       string
+		encoded    bool
 	}
-	// SetPoint URL/form encoding turns {{name}} into %7B%7Bname%7D%7D; replace
-	// those with the query-escaped extracted value.
-	out = encodedPlaceholderRe.ReplaceAllStringFunc(out, func(m string) string {
-		name := strings.TrimSpace(encodedPlaceholderRe.FindStringSubmatch(m)[1])
-		out, _ := url.PathUnescape(name)
-		name = out
-		if key, ok := strings.CutPrefix(name, "urlquery:"); ok {
-			name = key
-		}
-		if v, found := vars[name]; found {
-			return url.QueryEscape(v)
-		}
-		missing = name
-		return m
-	})
-	if missing != "" {
-		return "", fmt.Errorf("unresolved variable %q", missing)
+	var matches []placeholder
+	for _, m := range placeholderRe.FindAllStringSubmatchIndex(s, -1) {
+		matches = append(matches, placeholder{start: m[0], end: m[1], expr: s[m[2]:m[3]]})
 	}
-	return out, nil
+	for _, m := range encodedPlaceholderRe.FindAllStringSubmatchIndex(s, -1) {
+		raw := s[m[2]:m[3]]
+		decoded, err := url.QueryUnescape(raw)
+		if err != nil {
+			decoded = raw
+		}
+		matches = append(matches, placeholder{start: m[0], end: m[1], expr: decoded, encoded: true})
+	}
+	if len(matches) == 0 {
+		return s, nil
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].start < matches[j].start })
+	var b strings.Builder
+	pos := 0
+	for _, m := range matches {
+		if m.start < pos {
+			continue
+		}
+		b.WriteString(s[pos:m.start])
+		name := strings.TrimSpace(m.expr)
+		escape := m.encoded
+		if key, ok := strings.CutPrefix(name, "urlquery:"); ok {
+			name = strings.TrimSpace(key)
+			escape = true
+		}
+		v, ok := vars[name]
+		if !ok {
+			return "", fmt.Errorf("unresolved variable %q", name)
+		}
+		if escape {
+			b.WriteString(url.QueryEscape(v))
+		} else {
+			b.WriteString(v)
+		}
+		pos = m.end
+	}
+	b.WriteString(s[pos:])
+	return b.String(), nil
 }
 
 // extractValue captures one variable from a step response.

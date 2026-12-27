@@ -1,6 +1,9 @@
 package pipeline
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -92,11 +95,31 @@ func (cs *CallbackServer) HitSince(mark int, prefix string) bool {
 		mark = 0
 	}
 	for _, h := range cs.hits[mark:] {
-		if strings.HasPrefix(h.Path, prefix) {
+		if h.Path == prefix || strings.HasPrefix(h.Path, prefix+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// NewCallbackToken returns a random token used to tag callback URLs and keep
+// candidates and attempts isolated from each other.
+func NewCallbackToken() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("t%d", time.Now().UnixNano())
+}
+
+// NewRunID returns a timestamped run identifier with a random suffix so two
+// runs in the same second do not overwrite each other's directory.
+func NewRunID() string {
+	suffix := NewCallbackToken()
+	if len(suffix) > 6 {
+		suffix = suffix[:6]
+	}
+	return "run-" + time.Now().UTC().Format("20060102-150405") + "-" + suffix
 }
 
 // Close shuts the callback server down.

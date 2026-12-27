@@ -18,7 +18,7 @@ Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0
 ## The pipeline
 
 1. **Contract plans the proof.** For the candidate's class, a template mutates the captured request at the injection point to build the positive PoC, derives the negative control from the original request (trigger removed), and attaches declarative checks.
-2. **Positive PoC chain runs twice.** Both runs must execute every step and pass the positive checks. Steps run in order with a per-chain cookie jar (Set-Cookie from one step is sent on the next); `extract` rules capture values from a step response and substitute `{{name}}` placeholders in later steps' URL, headers, and body.
+2. **Positive PoC chain runs twice.** Both runs must execute every step and pass the positive checks. Steps run in order with a per-chain cookie jar (Set-Cookie from one step is sent on the next and overrides a stale cookie of the same name in a captured `Cookie` header); `extract` rules capture values from a step response and substitute `{{name}}` placeholders in later steps' URL, headers, and body. Each attempt gets its own callback token.
    - 0/2 pass -> `candidate` (not proven)
    - 1/2 pass -> `flaky`
 3. **Negative control runs only after the positive repeats.** The same chain with the exploit trigger removed from the target step must not exhibit the effect. Every other step (token fetch, setup, auth) still runs identically.
@@ -40,7 +40,7 @@ Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0
 
 Injection points: `query:<name>`, `header:<name>`, `body:<field>` (form-encoded), `path`.
 
-SSRF callback checks are scoped per replay using a callback log mark, so a positive hit never contaminates the negative control.
+SSRF callback checks are scoped per attempt using a callback log mark and a unique callback path, so a hit from one replay never contaminates another attempt or the negative control.
 
 ## Multi-request proof chains
 
@@ -69,10 +69,10 @@ A candidate can carry `chain` instead of `request`. Steps run in order; `point` 
 }
 ```
 
-- Placeholders: `{{name}}`, and `{{urlquery:name}}` when the substituted value needs URL escaping. Placeholders already URL-encoded by query mutation (`%7B%7Bname%7D%7D`) are also substituted with query-escaped values.
+- Placeholders: `{{name}}`, and `{{urlquery:name}}` when the substituted value needs URL escaping. Placeholders already URL-encoded by query mutation (`%7B%7Bname%7D%7D`, including `+` or `%20` padding) are also substituted with query-escaped values. Substitution is single-pass: a substituted value is never rescanned for placeholders.
 - Extract kinds: `regex` (default; pattern capture group 1 unless `group` is set), `json` (dot path like `data[0].csrf`), `header` (header name), `cookie` (cookie name from the chain cookie jar). Missing extraction fails the step unless `optional: true`.
-- Cookies set by an earlier step are sent automatically on later steps within the same chain run.
-- Checks evaluate the final step response by default. Set `step` on a check to assert against an earlier named step (`"step": "fetch-token"` or `"#1"`).
+- Cookies set by an earlier step are sent automatically on later steps within the same chain run. If a step sets a cookie with the same name as one in a captured `Cookie` header, the fresh cookie from the jar wins.
+- Checks evaluate the final step response by default. Set `check_step` on the candidate (or `hint.check_step`) to assert against an earlier named step (`"first"` or `"#1"`).
 - Evidence records every step for both positive runs and the negative control.
 
 ## Real targets
@@ -131,7 +131,7 @@ proofpipe verify --input candidates.json --session session.json \
   --out runs/real --workers 8 --timeout 15s
 ```
 
-- `--scope` enforces an allowlist; out-of-scope requests are demoted without being sent.
+- `--scope` enforces an allowlist for the initial request, redirects, and login requests; out-of-scope requests are demoted or rejected without being sent.
 - `--proxy` routes replays through Burp/ARTEXX; `--insecure` accepts self-signed TLS.
 - `--header 'Name: value'` adds default headers without a session file.
 - Remote SSRF targets cannot reach `127.0.0.1`, so bind the callback listener and give it a reachable base URL:
@@ -151,8 +151,8 @@ An environment is a directory that bundles target config, lifecycle hooks, auth 
 ```
 environments/demo/
   environment.json   # target config + hooks (checked in)
-  session.json       # cached login cookies (auto-managed)
-  state.json         # up/down + recorded PID (auto-managed)
+  session.json       # cached login cookies only, mode 0600 (auto-managed)
+  state.json         # up/down + PID + PID fingerprint (auto-managed)
   recipes.json       # verified recipes for this target
   target.log         # stdout/stderr of the started target
   runs/<run-id>/     # findings.json, metrics.json
@@ -193,9 +193,9 @@ environments/demo/
 **What the environment owns**
 
 - **Relative URLs:** candidate `request.url` and `chain[].request.url` starting with `/` resolve against `base_url`.
-- **Scope:** `allowed_hosts` defaults to the `base_url` host when omitted, so off-target requests are demoted before sending.
-- **Auth cache:** `login` (relative URLs resolve against `base_url`) runs once; cookies are saved to `session.json` with `updated_at`. Later runs reuse the cache until `session_ttl` expires, then log in again. Env headers/cookies are merged into every step.
-- **Lifecycle hooks:** `setup` runs from cold before `start`; `start` launches a long-running target in its own process group (stdout/stderr go to `target.log`, which is included in failure errors); health waits on `health_url` (2xx/3xx) or `base_url` (any HTTP response when no health URL).
+- **Scope:** `allowed_hosts` defaults to the `base_url` host:port (or hostname when no port is present) when omitted, and applies to initial requests, redirects, and login. Off-target requests are demoted or rejected before sending.
+- **Auth cache:** `login` (relative URLs resolve against `base_url`) runs once; harvested cookies and `updated_at` are saved to `session.json` (never login credentials, file mode `0600`). Later runs reuse the cache until `session_ttl` expires, then log in again. `env down` deletes the cache, and cold provisioning always logs in fresh. Env headers/cookies are merged into every step.
+- **Lifecycle hooks:** `setup` runs from cold before `start`; `start` launches a long-running target in its own process group (stdout/stderr go to `target.log`, which is included in failure errors); health waits on `health_url` (relative paths resolve against `base_url`, 2xx/3xx) or `base_url` (any HTTP response when no health URL). `teardown` runs on `env down` and when cold provisioning fails; setup-only environments count as provisioned and are torn down by `verify --env`.
 - **Snapshots:** `snapshot` runs once after setup/start/login. `restore` runs before **every chain attempt** (each positive replay and the negative control), giving each proof a clean target state. With `restore` configured, workers default to 1 unless `workers` is set explicitly.
 - **Durable state:** verified recipes and run outputs live in the environment directory, not a throwaway run folder.
 
@@ -208,7 +208,7 @@ proofpipe verify --env environments/demo --input examples/env-candidates.json
 proofpipe env down environments/demo    # kill recorded process group + teardown hook
 ```
 
-`verify --env` reuses a warm environment (`env up`) and leaves it running. If the environment is cold, `verify --env` brings it up for the run and tears it down afterwards. Run output defaults to `environments/<name>/runs/<run-id>/`; flags like `--workers`, `--timeout`, `--scope`, `--proxy`, `--session`, and `--header` override the environment for that run.
+`verify --env` reuses a warm environment (`env up`) and leaves it running. If the environment is cold, `verify --env` brings it up for the run and tears it down afterwards. Run output defaults to `environments/<name>/runs/<run-id>/`; flags like `--workers`, `--timeout`, `--scope`, `--proxy`, and `--session` override the environment for that run. Transport and scope flags are applied before `Up`, so health checks and login use them too; a per-run `--session` override is never written back into the environment cache.
 
 ## Candidate input for live targets
 

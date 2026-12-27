@@ -81,9 +81,17 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 		return fmt.Errorf("session login request: %w", err)
 	}
 	for k, v := range s.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	for k, v := range s.Login.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	if s.UserAgent != "" && req.Header.Get("User-Agent") == "" {
@@ -109,9 +117,11 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 	if s.Cookies == nil {
 		s.Cookies = map[string]string{}
 	}
+	now := time.Now()
 	rj.mu.Lock()
 	for _, ck := range rj.seen {
-		if ck.MaxAge < 0 {
+		expired := ck.MaxAge < 0 || (!ck.Expires.IsZero() && !ck.Expires.After(now))
+		if expired {
 			delete(s.Cookies, ck.Name)
 			continue
 		}
@@ -134,7 +144,7 @@ func MergeSessions(base, over *Session) *Session {
 			out.Headers = map[string]string{}
 		}
 		for k, v := range s.Headers {
-			out.Headers[k] = v
+			setHeader(out.Headers, k, v)
 		}
 		if out.Cookies == nil && len(s.Cookies) > 0 {
 			out.Cookies = map[string]string{}
@@ -146,7 +156,7 @@ func MergeSessions(base, over *Session) *Session {
 			out.UserAgent = s.UserAgent
 		}
 		if s.Login != nil {
-			req := *s.Login
+			req := cloneRequest(*s.Login)
 			out.Login = &req
 		}
 		if s.UpdatedAt != "" {

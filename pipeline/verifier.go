@@ -40,7 +40,10 @@ func New(cfg Config) *Pipeline {
 // recipes into the run directory.
 func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult, error) {
 	started := time.Now().UTC()
-	runID := "run-" + started.Format("20060102-150405")
+	runID := strings.TrimSpace(p.cfg.RunID)
+	if runID == "" {
+		runID = NewRunID()
+	}
 	outDir := p.cfg.OutDir
 	if outDir == "" {
 		outDir = filepath.Join("runs", runID)
@@ -88,8 +91,9 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		if len(c.Chain) == 0 && strings.TrimSpace(c.Request.URL) != "" {
 			c.Chain = []Step{{Name: "request", Request: c.Request}}
 		}
-		if len(c.Chain) == 0 {
-			// Leave it empty; the contract will report the missing request.
+		// Clone before normalizing so caller-owned slices are never mutated.
+		if len(c.Chain) > 0 {
+			c.Chain = cloneSteps(c.Chain)
 		}
 		for j := range c.Chain {
 			c.Chain[j].Request = normalizeRequest(c.Chain[j].Request)
@@ -118,8 +122,7 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 			defer wg.Done()
 			for idx := range jobs {
 				c := unique[idx]
-				token := fmt.Sprintf("t%d", idx+1)
-				f := p.verifyCandidate(ctx, c, token, cb, callbackBase)
+				f := p.verifyCandidate(ctx, c, cb, callbackBase)
 				findings[idx] = f
 			}
 		}()
@@ -183,7 +186,7 @@ func dedupeKey(c Candidate) string {
 	return strings.ToLower(c.Class + "|" + req.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
 }
 
-func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token string, cb *CallbackServer, callbackBase string) Finding {
+func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, cb *CallbackServer, callbackBase string) Finding {
 	start := time.Now()
 	f := Finding{
 		ID:          c.ID,
@@ -201,28 +204,48 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token strin
 		f.DurationMS = time.Since(start).Milliseconds()
 		return f
 	}
-	plan, err := contract.Plan(c, PlanContext{CallbackBase: callbackBase, Token: token})
+	// Plan each attempt with its own callback token so delayed callbacks can
+	// never contaminate a later attempt.
+	baseToken := NewCallbackToken()
+	planFor := func(suffix string) (ProofPlan, error) {
+		return contract.Plan(c, PlanContext{CallbackBase: callbackBase, Token: baseToken + "-" + suffix})
+	}
+	plan1, err := planFor("p1")
 	if err != nil {
 		f.Tier = TierCandidate
 		f.Reason = "plan: " + err.Error()
 		f.DurationMS = time.Since(start).Milliseconds()
 		return f
 	}
-	f.Payload = plan.Payload
-	f.Steps = len(plan.Positive.Steps)
-	f.PositiveChecks = plan.PositiveChecks
-	f.NegativeChecks = plan.NegativeChecks
+	plan2, err := planFor("p2")
+	if err != nil {
+		f.Tier = TierCandidate
+		f.Reason = "plan: " + err.Error()
+		f.DurationMS = time.Since(start).Milliseconds()
+		return f
+	}
+	planNeg, err := planFor("n1")
+	if err != nil {
+		f.Tier = TierCandidate
+		f.Reason = "plan: " + err.Error()
+		f.DurationMS = time.Since(start).Milliseconds()
+		return f
+	}
+	f.Payload = plan1.Payload
+	f.Steps = len(plan1.Positive.Steps)
+	f.PositiveChecks = plan1.PositiveChecks
+	f.NegativeChecks = planNeg.NegativeChecks
 
 	// Run the positive proof chain twice to catch flake.
-	pos1, ok1, detail1 := p.runChainAndCheck(ctx, plan.Positive, "pos_1", plan.PositiveChecks, cb)
-	pos2, ok2, detail2 := p.runChainAndCheck(ctx, plan.Positive, "pos_2", plan.PositiveChecks, cb)
+	pos1, ok1, detail1 := p.runChainAndCheck(ctx, plan1.Positive, "pos_1", plan1.PositiveChecks, cb)
+	pos2, ok2, detail2 := p.runChainAndCheck(ctx, plan2.Positive, "pos_2", plan2.PositiveChecks, cb)
 	f.Evidence = append(f.Evidence, pos1.Evidence...)
 	f.Evidence = append(f.Evidence, pos2.Evidence...)
 
 	switch {
 	case ok1 && ok2:
 		// Only pay for the negative control once the positive proof repeats.
-		neg, clean, negDetail := p.runChainAndCheck(ctx, plan.Negative, "neg_1", plan.NegativeChecks, cb)
+		neg, clean, negDetail := p.runChainAndCheck(ctx, planNeg.Negative, "neg_1", planNeg.NegativeChecks, cb)
 		f.Evidence = append(f.Evidence, neg.Evidence...)
 		if clean {
 			f.Tier = TierVerified
@@ -280,6 +303,56 @@ func (e *chainExecution) responseFor(step string) (Response, bool) {
 	return Response{}, false
 }
 
+// reconcileJarCookies removes static Cookie header entries that the chain's
+// cookie jar already has for this URL. Go's client appends jar cookies to the
+// header, so leaving the stale value would send the same cookie name twice.
+func reconcileJarCookies(req Request, jar http.CookieJar) Request {
+	if jar == nil {
+		return req
+	}
+	u, err := url.Parse(req.URL)
+	if err != nil {
+		return req
+	}
+	jarCookies := jar.Cookies(u)
+	if len(jarCookies) == 0 {
+		return req
+	}
+	existing := headerValue(req.Headers, "Cookie")
+	if existing == "" {
+		return req
+	}
+	jarNames := make(map[string]bool, len(jarCookies))
+	for _, ck := range jarCookies {
+		jarNames[ck.Name] = true
+	}
+	out := cloneRequest(req)
+	kept := make([]string, 0, 4)
+	for _, piece := range strings.Split(existing, ";") {
+		p := strings.TrimSpace(piece)
+		if p == "" {
+			continue
+		}
+		name, _, ok := strings.Cut(p, "=")
+		if !ok {
+			kept = append(kept, p)
+			continue
+		}
+		if jarNames[strings.TrimSpace(name)] {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) == 0 {
+		if k := headerKey(out.Headers, "Cookie"); k != "" {
+			delete(out.Headers, k)
+		}
+		return out
+	}
+	setHeader(out.Headers, "Cookie", strings.Join(kept, "; "))
+	return out
+}
+
 func (p *Pipeline) executeChain(ctx context.Context, chain Chain, seq string) chainExecution {
 	var exec chainExecution
 	if len(chain.Steps) == 0 {
@@ -302,6 +375,7 @@ func (p *Pipeline) executeChain(ctx context.Context, chain Chain, seq string) ch
 			exec.Err = fmt.Errorf("step %d (%s): %v", i+1, name, err)
 			return exec
 		}
+		req = reconcileJarCookies(req, jar)
 		ev := Evidence{Sequence: seq, Step: name, Request: req}
 		resp, rerr := p.replayWithClient(ctx, &client, req)
 		ev.Response = resp
@@ -344,11 +418,42 @@ func (p *Pipeline) runChainAndCheck(ctx context.Context, chain Chain, seq string
 	return exec, ok, detail
 }
 
-func (p *Pipeline) client() *http.Client {
-	if p.cfg.Client != nil {
-		return p.cfg.Client
+type scopeTransport struct {
+	base    http.RoundTripper
+	allowed []string
+}
+
+func (t *scopeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || !hostAllowed(req.URL.Host, req.URL.Hostname(), t.allowed) {
+		return nil, fmt.Errorf("out of scope: %s", req.URL)
 	}
-	return &http.Client{}
+	return t.base.RoundTrip(req)
+}
+
+// withScope wraps a client's transport so the initial request, redirects, and
+// login calls are all checked against the allowlist.
+func withScope(client *http.Client, allowed []string) *http.Client {
+	if client == nil {
+		client = &http.Client{}
+	}
+	if len(allowed) == 0 {
+		return client
+	}
+	c := *client
+	base := c.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.Transport = &scopeTransport{base: base, allowed: append([]string(nil), allowed...)}
+	return &c
+}
+
+func (p *Pipeline) client() *http.Client {
+	base := p.cfg.Client
+	if base == nil {
+		base = &http.Client{}
+	}
+	return withScope(base, p.cfg.AllowedHosts)
 }
 
 func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
@@ -379,6 +484,10 @@ func (p *Pipeline) replayWithClient(ctx context.Context, client *http.Client, re
 		return Response{Status: 0, Body: "request build error: " + err.Error()}, err
 	}
 	for k, v := range req.Headers {
+		if strings.EqualFold(k, "Host") {
+			hreq.Host = v
+			continue
+		}
 		hreq.Header.Set(k, v)
 	}
 	if hreq.Header.Get("User-Agent") == "" {
@@ -503,7 +612,7 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 			Class:          f.Class,
 			Stack:          f.Stack,
 			Point:          f.Point,
-			Payload:        f.Payload,
+			Payload:        recipePayload(f),
 			Steps:          f.Steps,
 			LastVerifiedAt: at.Format(time.RFC3339),
 		}
@@ -526,6 +635,15 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 		return nil, err
 	}
 	return recipes, nil
+}
+
+func recipePayload(f Finding) string {
+	if f.Class == "ssrf" {
+		// Callback URLs include a fresh port and token every run, so keep the
+		// recipe key stable instead of adding a new entry for each run.
+		return "$CALLBACK"
+	}
+	return f.Payload
 }
 
 func recipeKey(class, stack, point, payload string, steps int) string {

@@ -35,6 +35,31 @@ func hintOr(c Candidate, key, def string) string {
 // control chain. For single-request candidates both chains have one step; for
 // multi-request candidates the trigger is applied to the target step only.
 func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
+	plan, err := w.buildPlan(c, ctx)
+	if err != nil {
+		return ProofPlan{}, err
+	}
+	return applyCheckStep(c, plan), nil
+}
+
+func applyCheckStep(c Candidate, plan ProofPlan) ProofPlan {
+	step := strings.TrimSpace(c.CheckStep)
+	if step == "" {
+		step = strings.TrimSpace(c.Hint["check_step"])
+	}
+	if step == "" {
+		return plan
+	}
+	for i := range plan.PositiveChecks {
+		plan.PositiveChecks[i].Step = step
+	}
+	for i := range plan.NegativeChecks {
+		plan.NegativeChecks[i].Step = step
+	}
+	return plan
+}
+
+func (w webContract) buildPlan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	switch w.class {
 	case "sqli":
 		payload := hintOr(c, "payload", "'")

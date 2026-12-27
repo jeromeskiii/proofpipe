@@ -203,6 +203,19 @@ func verifyWithEnv(ctx context.Context, candidates []pipeline.Candidate, opts ve
 	if err != nil {
 		return err
 	}
+	// Apply transport overrides before Up so health checks and login use them.
+	if opts.insecure {
+		env.Insecure = true
+	}
+	if opts.proxy != "" {
+		env.Proxy = opts.proxy
+	}
+	if opts.timeout > 0 {
+		env.Timeout = opts.timeout.String()
+	}
+	if len(opts.allowed) > 0 {
+		env.AllowedHosts = append([]string(nil), opts.allowed...)
+	}
 	up, err := env.Up(ctx)
 	if err != nil {
 		return err
@@ -258,15 +271,12 @@ func verifyWithEnv(ctx context.Context, candidates []pipeline.Candidate, opts ve
 	if opts.out != "" {
 		cfg.OutDir = opts.out
 	} else {
-		runID := "run-" + time.Now().UTC().Format("20060102-150405")
-		cfg.OutDir = filepath.Join(env.Dir, "runs", runID)
+		cfg.RunID = pipeline.NewRunID()
+		cfg.OutDir = filepath.Join(env.Dir, "runs", cfg.RunID)
 	}
 	res, err := pipeline.New(cfg).Run(ctx, candidates)
 	if err != nil {
 		return err
-	}
-	if session != nil && session.Login != nil && session.UpdatedAt != "" {
-		_ = env.SaveSession(session)
 	}
 	printResult(res)
 	return nil

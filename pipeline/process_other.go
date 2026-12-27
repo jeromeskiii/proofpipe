@@ -10,6 +10,8 @@ import (
 
 func configureProcessGroup(cmd *exec.Cmd) {}
 
+func processFingerprint(pid int) string { return "" }
+
 func terminateProcessGroup(pid int) {
 	if pid <= 0 {
 		return

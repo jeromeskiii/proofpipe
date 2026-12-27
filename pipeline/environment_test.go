@@ -67,8 +67,8 @@ func TestEnvironmentLifecycleAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(env.AllowedHosts) != 1 || env.AllowedHosts[0] != "127.0.0.1" {
-		t.Fatalf("default allowed hosts should come from base_url: %v", env.AllowedHosts)
+	if want := fmt.Sprintf("127.0.0.1:%d", port); len(env.AllowedHosts) != 1 || env.AllowedHosts[0] != want {
+		t.Fatalf("default allowed hosts should come from base_url host:port (%s): %v", want, env.AllowedHosts)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -237,6 +237,22 @@ func TestEnvironmentSessionCache(t *testing.T) {
 	if up.Session == nil || up.Session.Cookies["sid"] != "ok" || up.Session.Login != nil {
 		t.Fatalf("unexpected prepared session: %+v", up.Session)
 	}
+	// The cache must contain harvested cookies only, never login credentials,
+	// and must be owner-readable only.
+	sessData, err := os.ReadFile(filepath.Join(envDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(sessData), "secret") || strings.Contains(string(sessData), `"login"`) {
+		t.Fatalf("session cache leaked login credentials: %s", sessData)
+	}
+	sessInfo, err := os.Stat(filepath.Join(envDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := sessInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("session cache mode = %o, want 600", perm)
+	}
 	st, err := env.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -302,6 +318,24 @@ func TestEnvironmentSessionCache(t *testing.T) {
 	}
 	if up3.Session == nil || up3.Session.Cookies["sid"] != "ok" || up3.Session.Login != nil {
 		t.Fatalf("re-login session invalid: %+v", up3.Session)
+	}
+
+	// Down clears the cache so a future target instance never gets stale cookies.
+	if err := env.Down(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "session.json")); !os.IsNotExist(err) {
+		t.Fatalf("session cache should be removed by Down, err=%v", err)
+	}
+	up4, err := env.Up(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loginCalls.Load() != 3 {
+		t.Fatalf("want re-login after Down cleared cache, login calls=%d", loginCalls.Load())
+	}
+	if up4.Session == nil || up4.Session.Cookies["sid"] != "ok" {
+		t.Fatalf("post-down session invalid: %+v", up4.Session)
 	}
 }
 

@@ -60,9 +60,10 @@ type Hook struct {
 
 // EnvState is persisted in state.json.
 type EnvState struct {
-	Status    string `json:"status"` // up or down
-	PID       int    `json:"pid,omitempty"`
-	StartedAt string `json:"started_at,omitempty"`
+	Status         string `json:"status"` // up or down
+	PID            int    `json:"pid,omitempty"`
+	PIDFingerprint string `json:"pid_fingerprint,omitempty"`
+	StartedAt      string `json:"started_at,omitempty"`
 }
 
 // UpResult describes the outcome of Environment.Up.
@@ -125,10 +126,14 @@ func LoadEnvironment(path string) (*Environment, error) {
 		return nil, fmt.Errorf("invalid base_url %q", e.BaseURL)
 	}
 	if len(e.AllowedHosts) == 0 {
-		e.AllowedHosts = []string{u.Hostname()}
+		// Default to the exact host:port origin, not the whole hostname.
+		e.AllowedHosts = []string{u.Host}
 	}
 	if e.Login != nil && strings.HasPrefix(e.Login.URL, "/") {
 		e.Login.URL = e.BaseURL + e.Login.URL
+	}
+	if strings.HasPrefix(e.HealthURL, "/") {
+		e.HealthURL = e.BaseURL + e.HealthURL
 	}
 	if _, err := parseDur(e.Timeout, 10*time.Second); err != nil {
 		return nil, fmt.Errorf("timeout: %w", err)
@@ -245,7 +250,9 @@ func (h *Hook) start(baseDir, name, baseURL, logPath string) (int, error) {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
-	_ = cmd.Process.Release()
+	// Reap the child when it exits instead of leaving a zombie until this
+	// process ends. Wait is safe in the background; Down kills it explicitly.
+	go func() { _ = cmd.Wait() }()
 	_ = logFile.Close()
 	return pid, nil
 }
@@ -264,6 +271,14 @@ func tailFile(path string, max int) string {
 func (e *Environment) statePath() string   { return filepath.Join(e.Dir, "state.json") }
 func (e *Environment) sessionPath() string { return filepath.Join(e.Dir, "session.json") }
 
+func (e *Environment) clearSessionCache() error {
+	err := os.Remove(e.sessionPath())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 func (e *Environment) readState() EnvState {
 	data, err := os.ReadFile(e.statePath())
 	if err != nil {
@@ -281,16 +296,20 @@ func (e *Environment) writeState(st EnvState) error {
 // isHealthy checks health_url (2xx/3xx) or, when unset, base_url (any HTTP
 // response means the target is reachable).
 func (e *Environment) isHealthy(ctx context.Context) bool {
+	client, err := e.Client()
+	if err != nil {
+		return false
+	}
+	return e.isHealthyWithClient(ctx, client)
+}
+
+func (e *Environment) isHealthyWithClient(ctx context.Context, client *http.Client) bool {
 	target := e.HealthURL
 	requireOK := target != ""
 	if target == "" {
 		target = e.BaseURL
 	}
 	if target == "" {
-		return false
-	}
-	client, err := e.Client()
-	if err != nil {
 		return false
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -316,9 +335,13 @@ func (e *Environment) waitHealthy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	client, err := e.Client()
+	if err != nil {
+		return err
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if e.isHealthy(ctx) {
+		if e.isHealthyWithClient(ctx, client) {
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -358,17 +381,32 @@ func (e *Environment) loadFreshSession() *Session {
 	return &s
 }
 
-// SaveSession persists the session cache in the environment directory.
+// SaveSession persists only harvested cookies and their timestamp (never login
+// credentials) in a 0600 cache file.
 func (e *Environment) SaveSession(s *Session) error {
 	if s == nil {
 		return nil
 	}
-	return (&Store{Dir: e.Dir}).WriteJSON("session.json", s)
+	cache := Session{Cookies: cloneStringMap(s.Cookies), UpdatedAt: s.UpdatedAt}
+	data, err := json.MarshalIndent(cache, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	path := e.sessionPath()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // PrepareSession builds the auth state for a run: env headers/cookies plus
 // fresh cached cookies, or runs the login request once and caches the result.
 func (e *Environment) PrepareSession(ctx context.Context) (*Session, error) {
+	return e.prepareSession(ctx, true)
+}
+
+func (e *Environment) prepareSession(ctx context.Context, allowCache bool) (*Session, error) {
 	sess := &Session{
 		Headers:   cloneStringMap(e.Headers),
 		Cookies:   cloneStringMap(e.Cookies),
@@ -379,22 +417,25 @@ func (e *Environment) PrepareSession(ctx context.Context) (*Session, error) {
 		login.Headers = cloneStringMap(e.Login.Headers)
 		sess.Login = &login
 	}
-	if cached := e.loadFreshSession(); cached != nil {
-		if sess.Cookies == nil {
-			sess.Cookies = map[string]string{}
+	if allowCache {
+		if cached := e.loadFreshSession(); cached != nil {
+			if sess.Cookies == nil {
+				sess.Cookies = map[string]string{}
+			}
+			for k, v := range cached.Cookies {
+				sess.Cookies[k] = v
+			}
+			sess.UpdatedAt = cached.UpdatedAt
+			sess.Login = nil
+			return sess, nil
 		}
-		for k, v := range cached.Cookies {
-			sess.Cookies[k] = v
-		}
-		sess.UpdatedAt = cached.UpdatedAt
-		sess.Login = nil
-		return sess, nil
 	}
 	if sess.Login != nil {
 		client, err := e.Client()
 		if err != nil {
 			return nil, err
 		}
+		client = withScope(client, e.AllowedHosts)
 		timeout, err := e.timeoutDuration()
 		if err != nil {
 			return nil, err
@@ -429,17 +470,25 @@ func (e *Environment) Up(ctx context.Context) (*UpResult, error) {
 		return &UpResult{AlreadyUp: true, PID: st.PID, Session: sess}, nil
 	}
 
-	if e.Hooks.Setup != nil {
-		if err := e.Hooks.Setup.run(ctx, e.Dir, e.Name, e.BaseURL); err != nil {
-			return nil, fmt.Errorf("setup hook: %w", err)
-		}
-	}
+	// Cold provisioning: stale cookies belong to the old target instance.
+	_ = e.clearSessionCache()
+	provisioned := e.Hooks.Setup != nil || e.Hooks.Start != nil
 	pid := 0
 	started := false
 	cleanup := func() {
 		if started && pid > 0 {
 			terminateProcessGroup(pid)
-			_ = e.writeState(EnvState{Status: "down"})
+		}
+		if provisioned && e.Hooks.Teardown != nil {
+			_ = e.Hooks.Teardown.run(context.Background(), e.Dir, e.Name, e.BaseURL)
+		}
+		_ = e.clearSessionCache()
+		_ = e.writeState(EnvState{Status: "down"})
+	}
+	if e.Hooks.Setup != nil {
+		if err := e.Hooks.Setup.run(ctx, e.Dir, e.Name, e.BaseURL); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("setup hook: %w", err)
 		}
 	}
 	if e.Hooks.Start != nil {
@@ -462,7 +511,7 @@ func (e *Environment) Up(ctx context.Context) (*UpResult, error) {
 		}
 		return nil, fmt.Errorf("start target: %w", err)
 	}
-	sess, err := e.PrepareSession(ctx)
+	sess, err := e.prepareSession(ctx, false)
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("prepare session: %w", err)
@@ -474,18 +523,18 @@ func (e *Environment) Up(ctx context.Context) (*UpResult, error) {
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if err := e.writeState(EnvState{Status: "up", PID: pid, StartedAt: now}); err != nil {
+	if err := e.writeState(EnvState{Status: "up", PID: pid, PIDFingerprint: processFingerprint(pid), StartedAt: now}); err != nil {
 		cleanup()
 		return nil, err
 	}
-	return &UpResult{StartedByUs: started, PID: pid, Session: sess}, nil
+	return &UpResult{StartedByUs: provisioned, PID: pid, Session: sess}, nil
 }
 
 // Down stops the environment's started target (by recorded PID/process group),
-// runs the teardown hook, and marks the environment down.
+// runs the teardown hook, clears cached auth, and marks the environment down.
 func (e *Environment) Down(ctx context.Context) error {
 	st := e.readState()
-	if st.PID > 0 {
+	if st.PID > 0 && (st.PIDFingerprint == "" || processFingerprint(st.PID) == st.PIDFingerprint) {
 		terminateProcessGroup(st.PID)
 	}
 	var firstErr error
@@ -494,6 +543,7 @@ func (e *Environment) Down(ctx context.Context) error {
 			firstErr = fmt.Errorf("teardown hook: %w", err)
 		}
 	}
+	_ = e.clearSessionCache()
 	if err := e.writeState(EnvState{Status: "down"}); err != nil && firstErr == nil {
 		firstErr = err
 	}

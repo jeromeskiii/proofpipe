@@ -87,10 +87,7 @@ func CandidatesFromHAR(data []byte, opts ImportOptions) ([]Candidate, error) {
 			case "content-length", "host", "connection":
 				continue
 			}
-			if req.Headers == nil {
-				req.Headers = map[string]string{}
-			}
-			req.Headers[name] = h.Value
+			req.Headers = addRequestHeader(req.Headers, name, h.Value)
 		}
 		if e.Request.PostData != nil && e.Request.PostData.Text != "" {
 			req.Body = e.Request.PostData.Text
@@ -375,10 +372,25 @@ func parseRawRequest(block, baseURL string) (Request, error) {
 		case "content-length", "host", "connection":
 			continue
 		}
-		if req.Headers == nil {
-			req.Headers = map[string]string{}
-		}
-		req.Headers[name] = value
+		req.Headers = addRequestHeader(req.Headers, name, value)
 	}
 	return req, nil
+}
+
+// addRequestHeader appends repeated header fields instead of overwriting them.
+// HTTP/2 clients often emit several cookie header entries.
+func addRequestHeader(headers map[string]string, name, value string) map[string]string {
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	if k := headerKey(headers, name); k != "" {
+		sep := ", "
+		if strings.EqualFold(name, "Cookie") {
+			sep = "; "
+		}
+		headers[k] = headers[k] + sep + value
+		return headers
+	}
+	headers[name] = value
+	return headers
 }

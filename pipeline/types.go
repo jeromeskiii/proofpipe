@@ -72,6 +72,10 @@ type Candidate struct {
 	// TargetStep selects the step Point mutates: a step name, "#N" (1-based),
 	// or "" / "last" for the final step.
 	TargetStep string `json:"target_step,omitempty"`
+	// CheckStep selects which chain step's response checks evaluate: a step
+	// name, "#N" (1-based), or "" / "final" for the final step. It can also be
+	// supplied as hint.check_step.
+	CheckStep string `json:"check_step,omitempty"`
 }
 
 // Tier is the trust level of a finding.
@@ -184,6 +188,7 @@ type RunResult struct {
 
 // Config controls a pipeline run.
 type Config struct {
+	RunID           string // optional; defaults to a timestamp + random suffix
 	OutDir          string
 	RecipeDir       string
 	Workers         int
