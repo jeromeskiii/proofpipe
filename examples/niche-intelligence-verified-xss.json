@@ -1,0 +1,22 @@
+[
+  {
+    "id": "ni-xss-report",
+    "class": "xss",
+    "title": "Unencoded HTML reflection in markdown report",
+    "severity": "low",
+    "point": "json:business",
+    "request": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8799/api/report",
+      "headers": {
+        "Host": "127.0.0.1:8799",
+        "Authorization": "Basic b3BlcmF0b3I6cHJvb2ZwaXBlLXZlcmlmeS1wYXNzd29yZC0xMjM0",
+        "Content-Type": "application/json"
+      },
+      "body": "{\"business\": \"Demo Print Studio (fictional)\", \"industry\": \"Screen printing and signage\", \"market\": \"Illustrative regional market\", \"period\": \"90 days\", \"currency\": \"USD\", \"notes\": \"All figures, competitor observations, and buyer assumptions are fictional examples. Replace them with verified local research.\", \"evidence\": [{\"id\": \"E1\", \"source\": \"Synthetic demonstration only\", \"claim\": \"Hypothetical buyer demand and delivery costs; no real market research performed.\", \"kind\": \"other\", \"state\": \"illustrative\", \"date\": \"\"}], \"opportunities\": [{\"name\": \"Corporate apparel programs\", \"offer\": \"Quarterly branded apparel orders\", \"buyer\": \"HR and operations teams\", \"competition\": \"Hypothesis: local shops offer one-off orders; recurring service may differentiate.\", \"next_test\": \"Interview 12 qualified buyers; obtain real cost quotes and a signed pilot commitment.\", \"ratings\": {\"profit\": 4, \"buyers\": 3, \"capacity\": 4, \"competition\": 3, \"repeat\": 4}, \"refs\": {\"profit\": [\"E1\"], \"buyers\": [\"E1\"], \"capacity\": [\"E1\"], \"competition\": [\"E1\"], \"repeat\": [\"E1\"]}, \"financial_refs\": [\"E1\"], \"financials\": {\"units\": 15, \"price\": 1100, \"variable_cost\": 600, \"fee_pct\": 3, \"fixed_cost\": 1000, \"launch_cost\": 600, \"consulting_fee\": 950}}, {\"name\": \"Event merchandise packages\", \"offer\": \"Small-batch event shirts and signage\", \"buyer\": \"Event coordinators\", \"competition\": \"Hypothesis: demand is seasonal and turnaround matters.\", \"next_test\": \"Interview 12 qualified buyers; obtain real cost quotes and a signed pilot commitment.\", \"ratings\": {\"profit\": 3, \"buyers\": 4, \"capacity\": 4, \"competition\": 3, \"repeat\": 2}, \"refs\": {\"profit\": [\"E1\"], \"buyers\": [\"E1\"], \"capacity\": [\"E1\"], \"competition\": [\"E1\"], \"repeat\": [\"E1\"]}, \"financial_refs\": [\"E1\"], \"financials\": {\"units\": 10, \"price\": 800, \"variable_cost\": 500, \"fee_pct\": 3, \"fixed_cost\": 1000, \"launch_cost\": 400, \"consulting_fee\": 950}}]}"
+    },
+    "hint": {
+      "payload": "<svg/onload=alert(1)>"
+    }
+  }
+]

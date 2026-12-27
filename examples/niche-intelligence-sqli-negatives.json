@@ -1,0 +1,60 @@
+[
+  {
+    "id": "ni-sqli-bool-date",
+    "class": "sqli",
+    "title": "Boolean SQLi (quote breakout) on validated date param",
+    "severity": "medium",
+    "stack": "sqlite",
+    "point": "query:start",
+    "request": {
+      "method": "GET",
+      "url": "http://127.0.0.1:8799/api/revenue/workspace?start=2026-01-01&end=2026-02-01",
+      "headers": {
+        "Host": "127.0.0.1:8799",
+        "Authorization": "Basic b3BlcmF0b3I6cHJvb2ZwaXBlLXZlcmlmeS1wYXNzd29yZC0xMjM0"
+      }
+    },
+    "hint": {
+      "technique": "boolean"
+    }
+  },
+  {
+    "id": "ni-sqli-time-date",
+    "class": "sqli",
+    "title": "Time-based SQLi on validated date param",
+    "severity": "medium",
+    "stack": "sqlite",
+    "point": "query:start",
+    "request": {
+      "method": "GET",
+      "url": "http://127.0.0.1:8799/api/revenue/workspace?start=2026-01-01&end=2026-02-01",
+      "headers": {
+        "Host": "127.0.0.1:8799",
+        "Authorization": "Basic b3BlcmF0b3I6cHJvb2ZwaXBlLXZlcmlmeS1wYXNzd29yZC0xMjM0"
+      }
+    },
+    "hint": {
+      "technique": "time",
+      "delay_ms": "1000"
+    }
+  },
+  {
+    "id": "ni-sqli-bool-proj",
+    "class": "sqli",
+    "title": "Boolean SQLi on raw bound project_id param",
+    "severity": "medium",
+    "stack": "sqlite",
+    "point": "query:project_id",
+    "request": {
+      "method": "GET",
+      "url": "http://127.0.0.1:8799/api/actions?project_id=abc",
+      "headers": {
+        "Host": "127.0.0.1:8799",
+        "Authorization": "Basic b3BlcmF0b3I6cHJvb2ZwaXBlLXZlcmlmeS1wYXNzd29yZC0xMjM0"
+      }
+    },
+    "hint": {
+      "technique": "boolean"
+    }
+  }
+]
