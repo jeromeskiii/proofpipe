@@ -1,0 +1,388 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const maxResponseBytes = 2 << 20 // 2 MiB
+
+// Pipeline runs web proofs with a bounded worker pool.
+type Pipeline struct {
+	cfg       Config
+	contracts map[string]Contract
+}
+
+// New builds a pipeline with defaults applied.
+func New(cfg Config) *Pipeline {
+	if cfg.Workers <= 0 {
+		cfg.Workers = 4
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	return &Pipeline{cfg: cfg, contracts: WebContracts()}
+}
+
+// Run verifies candidates, dedupes them, and writes findings, metrics, and
+// recipes into the run directory.
+func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult, error) {
+	started := time.Now().UTC()
+	runID := "run-" + started.Format("20060102-150405")
+	outDir := p.cfg.OutDir
+	if outDir == "" {
+		outDir = filepath.Join("runs", runID)
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create run dir: %w", err)
+	}
+
+	cb, err := NewCallbackServer()
+	if err != nil {
+		return nil, fmt.Errorf("start callback server: %w", err)
+	}
+	defer cb.Close()
+
+	// Normalize and dedupe: same class, sink, and parameter collapse to one proof.
+	seen := make(map[string]bool)
+	seenIDs := make(map[string]bool)
+	unique := make([]Candidate, 0, len(candidates))
+	deduped := 0
+	for i, c := range candidates {
+		c.Class = strings.ToLower(strings.TrimSpace(c.Class))
+		c.Request.Method = strings.ToUpper(strings.TrimSpace(c.Request.Method))
+		if c.Request.Method == "" {
+			c.Request.Method = http.MethodGet
+		}
+		if c.ID == "" {
+			c.ID = fmt.Sprintf("cand-%03d", i+1)
+		}
+		key := dedupeKey(c)
+		if seen[key] {
+			deduped++
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, c)
+	}
+
+	findings := make([]Finding, len(unique))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < p.cfg.Workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				c := unique[idx]
+				token := fmt.Sprintf("t%d", idx+1)
+				f := p.verifyCandidate(ctx, c, token, cb)
+				findings[idx] = f
+			}
+		}()
+	}
+	for idx := range unique {
+		jobs <- idx
+	}
+	close(jobs)
+	wg.Wait()
+
+	// Assign stable unique finding IDs.
+	for i := range findings {
+		base := findings[i].ID
+		if base == "" {
+			base = fmt.Sprintf("finding-%03d", i+1)
+		}
+		id := base
+		for n := 2; seenIDs[id]; n++ {
+			id = fmt.Sprintf("%s-%d", base, n)
+		}
+		seenIDs[id] = true
+		findings[i].ID = id
+	}
+
+	finished := time.Now().UTC()
+	metrics := buildMetrics(runID, started, finished, candidates, unique, deduped, findings)
+	recipes, err := p.updateRecipes(outDir, findings, finished)
+	if err != nil {
+		return nil, fmt.Errorf("update recipes: %w", err)
+	}
+
+	store := &Store{Dir: outDir}
+	if err := store.WriteJSON("findings.json", findings); err != nil {
+		return nil, err
+	}
+	if err := store.WriteJSON("metrics.json", metrics); err != nil {
+		return nil, err
+	}
+
+	return &RunResult{
+		RunID:    runID,
+		OutDir:   outDir,
+		Findings: findings,
+		Metrics:  metrics,
+		Recipes:  recipes,
+	}, nil
+}
+
+func dedupeKey(c Candidate) string {
+	u, err := url.Parse(c.Request.URL)
+	if err != nil {
+		return c.Class + "|" + c.Request.Method + "|" + c.Request.URL + "|" + c.Point
+	}
+	// Ignore query string: the injection point already identifies the parameter.
+	return strings.ToLower(c.Class + "|" + c.Request.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
+}
+
+func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token string, cb *CallbackServer) Finding {
+	start := time.Now()
+	f := Finding{
+		ID:          c.ID,
+		CandidateID: c.ID,
+		Class:       c.Class,
+		Title:       c.Title,
+		Severity:    c.Severity,
+		Stack:       c.Stack,
+		Point:       c.Point,
+	}
+	contract, ok := p.contracts[c.Class]
+	if !ok {
+		f.Tier = TierCandidate
+		f.Reason = fmt.Sprintf("unsupported class %q", c.Class)
+		f.DurationMS = time.Since(start).Milliseconds()
+		return f
+	}
+	plan, err := contract.Plan(c, PlanContext{CallbackBase: cb.BaseURL(), Token: token})
+	if err != nil {
+		f.Tier = TierCandidate
+		f.Reason = "plan: " + err.Error()
+		f.DurationMS = time.Since(start).Milliseconds()
+		return f
+	}
+	f.Payload = plan.Payload
+	f.PositiveChecks = plan.PositiveChecks
+	f.NegativeChecks = plan.NegativeChecks
+
+	// Run the positive PoC twice to catch flake.
+	pos1, ok1, detail1 := p.runAndCheck(ctx, plan.Positive, "pos_1", plan.PositiveChecks, cb)
+	pos2, ok2, detail2 := p.runAndCheck(ctx, plan.Positive, "pos_2", plan.PositiveChecks, cb)
+	f.Evidence = append(f.Evidence, pos1, pos2)
+
+	switch {
+	case ok1 && ok2:
+		// Only pay for the negative control once the positive proof repeats.
+		neg, clean, negDetail := p.runAndCheck(ctx, plan.Negative, "neg_1", plan.NegativeChecks, cb)
+		f.Evidence = append(f.Evidence, neg)
+		if clean {
+			f.Tier = TierVerified
+			f.Reason = "positive proven 2/2; negative control clean"
+		} else {
+			f.Tier = TierReproduced
+			f.Reason = "positive proven 2/2; negative control also showed the effect: " + negDetail
+		}
+	case ok1 != ok2:
+		f.Tier = TierFlaky
+		if ok1 {
+			f.Reason = "positive proven 1/2; second run failed: " + detail2
+		} else {
+			f.Reason = "positive proven 1/2; first run failed: " + detail1
+		}
+	default:
+		f.Tier = TierCandidate
+		f.Reason = "positive not proven: " + detail1
+	}
+	f.DurationMS = time.Since(start).Milliseconds()
+	return f
+}
+
+func (p *Pipeline) runAndCheck(ctx context.Context, req Request, seq string, checks []Check, cb *CallbackServer) (Evidence, bool, string) {
+	ev := Evidence{Sequence: seq, Request: req}
+	cbMark := cb.Mark()
+	resp, err := p.replay(ctx, req)
+	ev.Response = resp
+	if err != nil {
+		return ev, false, "request error: " + err.Error()
+	}
+	ok, detail := EvalChecks(checks, resp, cb, cbMark)
+	return ev, ok, detail
+}
+
+func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
+	rctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+	defer cancel()
+
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	var body io.Reader
+	if req.Body != "" {
+		body = strings.NewReader(req.Body)
+	}
+	hreq, err := http.NewRequestWithContext(rctx, method, req.URL, body)
+	if err != nil {
+		return Response{Status: 0, Body: "request build error: " + err.Error()}, err
+	}
+	for k, v := range req.Headers {
+		hreq.Header.Set(k, v)
+	}
+	if hreq.Header.Get("User-Agent") == "" {
+		hreq.Header.Set("User-Agent", "proofpipe/0.1")
+	}
+
+	client := p.cfg.Client
+	if client == nil {
+		client = &http.Client{}
+	}
+	start := time.Now()
+	resp, err := client.Do(hreq)
+	dur := time.Since(start).Milliseconds()
+	if err != nil {
+		return Response{Status: 0, Body: "request error: " + err.Error(), DurationMS: dur}, err
+	}
+	defer resp.Body.Close()
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if rerr != nil {
+		return Response{Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: string(data), DurationMS: dur}, rerr
+	}
+	return Response{
+		Status:     resp.StatusCode,
+		Headers:    flattenHeaders(resp.Header),
+		Body:       string(data),
+		DurationMS: dur,
+	}, nil
+}
+
+func flattenHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vals := range h {
+		out[k] = strings.Join(vals, ", ")
+	}
+	return out
+}
+
+func buildMetrics(runID string, started, finished time.Time, all, unique []Candidate, deduped int, findings []Finding) Metrics {
+	m := Metrics{
+		RunID:      runID,
+		StartedAt:  started.Format(time.RFC3339),
+		DurationMS: finished.Sub(started).Milliseconds(),
+		Candidates: len(all),
+		Deduped:    deduped,
+		Unique:     len(unique),
+		ByClass:    make(map[string]ClassMetrics),
+	}
+	var totalFindingMS int64
+	for _, f := range findings {
+		totalFindingMS += f.DurationMS
+		cm := m.ByClass[f.Class]
+		cm.Candidates++
+		switch f.Tier {
+		case TierVerified:
+			m.Verified++
+			cm.Verified++
+		case TierReproduced:
+			m.Reproduced++
+			cm.Reproduced++
+			m.ControlFailures++
+		case TierFlaky:
+			m.Flaky++
+			cm.Flaky++
+		default:
+			m.Unverified++
+			cm.Unverified++
+		}
+		m.ByClass[f.Class] = cm
+	}
+	if len(findings) > 0 {
+		m.AvgFindingMS = totalFindingMS / int64(len(findings))
+	}
+	if len(findings) > 0 {
+		m.VerificationRate = float64(m.Verified) / float64(len(findings))
+	}
+	hours := finished.Sub(started).Hours()
+	if hours > 0 {
+		m.ProofsPerHour = float64(m.Verified) / hours
+	}
+	return m
+}
+
+func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time) ([]Recipe, error) {
+	dir := p.cfg.RecipeDir
+	if dir == "" {
+		dir = outDir
+	}
+	path := filepath.Join(dir, "recipes.json")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	var recipes []Recipe
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &recipes)
+	}
+	idx := make(map[string]int, len(recipes))
+	for i, r := range recipes {
+		idx[recipeKey(r.Class, r.Stack, r.Point, r.Payload)] = i
+	}
+	for _, f := range findings {
+		if f.Tier != TierVerified {
+			continue
+		}
+		r := Recipe{
+			Class:          f.Class,
+			Stack:          f.Stack,
+			Point:          f.Point,
+			Payload:        f.Payload,
+			LastVerifiedAt: at.Format(time.RFC3339),
+		}
+		k := recipeKey(r.Class, r.Stack, r.Point, r.Payload)
+		if i, ok := idx[k]; ok {
+			recipes[i].VerifiedCount++
+			recipes[i].LastVerifiedAt = r.LastVerifiedAt
+		} else {
+			r.VerifiedCount = 1
+			recipes = append(recipes, r)
+			idx[k] = len(recipes) - 1
+		}
+	}
+	sort.Slice(recipes, func(i, j int) bool {
+		ki := recipeKey(recipes[i].Class, recipes[i].Stack, recipes[i].Point, recipes[i].Payload)
+		kj := recipeKey(recipes[j].Class, recipes[j].Stack, recipes[j].Point, recipes[j].Payload)
+		return ki < kj
+	})
+	if err := (&Store{Dir: dir}).WriteJSON("recipes.json", recipes); err != nil {
+		return nil, err
+	}
+	return recipes, nil
+}
+
+func recipeKey(class, stack, point, payload string) string {
+	return class + "|" + stack + "|" + point + "|" + payload
+}
+
+// Store writes JSON artifacts into a run directory.
+type Store struct {
+	Dir string
+}
+
+// WriteJSON writes v as indented JSON to Dir/name.
+func (s *Store) WriteJSON(name string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", name, err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(s.Dir, name), data, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	return nil
+}

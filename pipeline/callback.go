@@ -1,0 +1,89 @@
+package pipeline
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// CallbackHit is one inbound request observed by the pipeline's callback server.
+type CallbackHit struct {
+	Method string
+	Path   string
+	Query  string
+	At     time.Time
+}
+
+// CallbackServer is a local HTTP listener used by callback-based proofs (SSRF).
+type CallbackServer struct {
+	ln   net.Listener
+	srv  *http.Server
+	mu   sync.Mutex
+	hits []CallbackHit
+}
+
+// NewCallbackServer binds a local listener on 127.0.0.1:0.
+func NewCallbackServer() (*CallbackServer, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	cs := &CallbackServer{ln: ln}
+	cs.srv = &http.Server{Handler: http.HandlerFunc(cs.handle)}
+	go func() { _ = cs.srv.Serve(ln) }()
+	return cs, nil
+}
+
+func (cs *CallbackServer) handle(w http.ResponseWriter, r *http.Request) {
+	cs.mu.Lock()
+	cs.hits = append(cs.hits, CallbackHit{
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Query:  r.URL.RawQuery,
+		At:     time.Now().UTC(),
+	})
+	cs.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ok")
+}
+
+// BaseURL is the http URL of the callback listener.
+func (cs *CallbackServer) BaseURL() string {
+	return "http://" + cs.ln.Addr().String()
+}
+
+// Mark returns the current callback log position. Pass it to HitSince to
+// only observe callbacks caused by a replay that starts after the mark.
+func (cs *CallbackServer) Mark() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return len(cs.hits)
+}
+
+// Hit reports whether any observed callback path starts with prefix.
+func (cs *CallbackServer) Hit(prefix string) bool {
+	return cs.HitSince(0, prefix)
+}
+
+// HitSince reports whether a callback matching prefix arrived at or after mark.
+func (cs *CallbackServer) HitSince(mark int, prefix string) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if mark < 0 {
+		mark = 0
+	}
+	for _, h := range cs.hits[mark:] {
+		if strings.HasPrefix(h.Path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Close shuts the callback server down.
+func (cs *CallbackServer) Close() {
+	_ = cs.srv.Close()
+}
