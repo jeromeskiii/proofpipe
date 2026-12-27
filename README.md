@@ -42,6 +42,64 @@ Injection points: `query:<name>`, `header:<name>`, `body:<field>` (form-encoded)
 
 SSRF callback checks are scoped per replay using a callback log mark, so a positive hit never contaminates the negative control.
 
+## Real targets
+
+**1. Capture traffic.** Export a HAR from browser devtools or your proxy, or save a raw HTTP request from Burp / netcat.
+
+**2. Import candidates from the capture.**
+
+```bash
+# HAR (filters by URL substring, one candidate per matching entry)
+proofpipe import --har traffic.har --url-substr /search \
+  --class sqli --point query:q --out candidates.json
+
+# Raw HTTP request (relative targets need --base-url)
+proofpipe import --raw request.txt --base-url https://target.test \
+  --class xss --point query:q --out candidates.json
+```
+
+Import flags map to contract hints: `--payload`, `--marker`, `--other-id`, `--negative`, plus `--id`, `--title`, `--severity`, `--stack`. Captured headers, cookies, and bodies are preserved; `Host`, `Content-Length`, `Connection`, and HTTP/2 pseudo-headers are dropped so replay is faithful.
+
+**3. Provide auth state (optional session file).**
+
+```json
+{
+  "headers": { "Authorization": "Bearer eyJ..." },
+  "user_agent": "Mozilla/5.0 ...",
+  "cookies": { "sid": "abc123" },
+  "login": {
+    "method": "POST",
+    "url": "https://target.test/login",
+    "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+    "body": "username=alice&password=secret"
+  }
+}
+```
+
+`login` runs once per run and every `Set-Cookie` (including redirects) is harvested into the session. Session headers and cookies are merged into each candidate request; values already present in the captured request win.
+
+**4. Verify against the live target.**
+
+```bash
+proofpipe verify --input candidates.json --session session.json \
+  --scope target.test,*.target.test \
+  --proxy http://127.0.0.1:8080 --insecure \
+  --out runs/real --workers 8 --timeout 15s
+```
+
+- `--scope` enforces an allowlist; out-of-scope requests are demoted without being sent.
+- `--proxy` routes replays through Burp/ARTEXX; `--insecure` accepts self-signed TLS.
+- `--header 'Name: value'` adds default headers without a session file.
+- Remote SSRF targets cannot reach `127.0.0.1`, so bind the callback listener and give it a reachable base URL:
+
+```bash
+proofpipe verify --input candidates.json \
+  --callback-listen 0.0.0.0:8888 \
+  --callback-url https://your-tunnel.example.com
+```
+
+The tunnel must forward `/cb/<token>` paths to the local listener; callback hits are still detected locally and scoped per replay.
+
 ## Candidate input for live targets
 
 ```json
@@ -76,16 +134,19 @@ go run ./cmd/proofpipe metrics --run runs/verify
 - `pipeline/mutate.go` - injection-point mutation and negative-control derivation.
 - `pipeline/checks.go` - declarative checks over HTTP responses and callback hits.
 - `pipeline/contracts_web.go` - per-class proof templates.
-- `pipeline/verifier.go` - dedupe, worker pool, tiers, evidence/funnel/recipes.
+- `pipeline/verifier.go` - dedupe, worker pool, tiers, evidence/funnel/recipes, scope guard.
+- `pipeline/session.go` - session headers/cookies and one-shot login bootstrap.
+- `pipeline/har.go` - HAR and raw HTTP request import into candidates.
+- `pipeline/httpclient.go` - replay client with `--insecure` and `--proxy` support.
 - `pipeline/callback.go` - local callback listener for SSRF proofs.
 - `pipeline/demo.go` - demo target launcher and demo candidates.
-- `cmd/proofpipe/main.go` - `demo`, `verify`, `metrics`.
+- `cmd/proofpipe/main.go` - `demo`, `import`, `verify`, `metrics`.
 - `demo/vulnapp.py` - intentionally vulnerable target for the demo/tests.
 
 ## Deliberately next
 
-- Auth sessions/cookies and multi-request PoC chains.
+- Multi-request PoC chains and dynamic CSRF/nonce extraction from login pages.
 - Reusable per-target environments: seeded data, cached sessions, snapshot/restore, warm pool.
-- More payloads per class (boolean/time-blind SQLi, stored XSS) and an LLM verifier fallback only for novel classes.
+- More payloads per class (boolean/time-blind SQLi, stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
 - Persistent recipe library across runs (`--recipes`) and proof throughput per dollar.
 - Control assertions on server-side state (DB rows, logs) where available.

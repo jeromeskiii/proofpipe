@@ -148,9 +148,13 @@ type RunResult struct {
 
 // Config controls a pipeline run.
 type Config struct {
-	OutDir    string
-	RecipeDir string
-	Workers   int
-	Timeout   time.Duration
-	Client    *http.Client
+	OutDir          string
+	RecipeDir       string
+	Workers         int
+	Timeout         time.Duration
+	Client          *http.Client
+	Session         *Session
+	AllowedHosts    []string // optional scope guard; empty allows any host
+	CallbackListen  string   // e.g. 127.0.0.1:0 or 0.0.0.0:8888
+	CallbackBaseURL string   // public/tunnel URL that forwards to CallbackListen
 }

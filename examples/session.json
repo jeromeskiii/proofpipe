@@ -1,0 +1,17 @@
+{
+  "headers": {
+    "Authorization": "Bearer replace-me"
+  },
+  "user_agent": "Mozilla/5.0 (proofpipe)",
+  "cookies": {
+    "sid": "replace-me"
+  },
+  "login": {
+    "method": "POST",
+    "url": "https://target.test/login",
+    "headers": {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    "body": "username=alice&password=secret"
+  }
+}

@@ -27,7 +27,16 @@ type CallbackServer struct {
 
 // NewCallbackServer binds a local listener on 127.0.0.1:0.
 func NewCallbackServer() (*CallbackServer, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return NewCallbackServerAt("127.0.0.1:0")
+}
+
+// NewCallbackServerAt binds a callback listener on addr (e.g. 0.0.0.0:8888
+// when a tunnel forwards a public URL to this port).
+func NewCallbackServerAt(addr string) (*CallbackServer, error) {
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -50,9 +59,16 @@ func (cs *CallbackServer) handle(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "ok")
 }
 
-// BaseURL is the http URL of the callback listener.
+// BaseURL is the http URL of the callback listener. Wildcard binds are
+// reported as 127.0.0.1 so local targets can reach them.
 func (cs *CallbackServer) BaseURL() string {
-	return "http://" + cs.ln.Addr().String()
+	addr := cs.ln.Addr().String()
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			addr = net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return "http://" + addr
 }
 
 // Mark returns the current callback log position. Pass it to HitSince to

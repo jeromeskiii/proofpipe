@@ -7,7 +7,7 @@ import (
 
 // sqlErrorPattern recognizes common database error messages that prove an
 // injected quote broke out of the query.
-const sqlErrorPattern = `(?i)(unrecognized token|syntax error|sqlstate|sqlite|ora-[0-9]{5}|mysql|postgres|pg::|odbc|unterminated quoted string|quoted string)`
+const sqlErrorPattern = `(?i)(unrecognized token|syntax error|sql syntax|sqlstate|sql exception|sqlexception|sqlite|ora-[0-9]{5}|mysql|postgres|pg::|odbc|unterminated (quoted )?string|quoted string not properly terminated|sql command not properly ended|invalid query)`
 
 type webContract struct {
 	class string

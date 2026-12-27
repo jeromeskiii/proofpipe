@@ -47,11 +47,21 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		return nil, fmt.Errorf("create run dir: %w", err)
 	}
 
-	cb, err := NewCallbackServer()
+	if p.cfg.Session != nil {
+		if err := p.cfg.Session.Bootstrap(ctx, p.client(), p.cfg.Timeout); err != nil {
+			return nil, fmt.Errorf("bootstrap session: %w", err)
+		}
+	}
+
+	cb, err := NewCallbackServerAt(p.cfg.CallbackListen)
 	if err != nil {
 		return nil, fmt.Errorf("start callback server: %w", err)
 	}
 	defer cb.Close()
+	callbackBase := cb.BaseURL()
+	if p.cfg.CallbackBaseURL != "" {
+		callbackBase = strings.TrimRight(p.cfg.CallbackBaseURL, "/")
+	}
 
 	// Normalize and dedupe: same class, sink, and parameter collapse to one proof.
 	seen := make(map[string]bool)
@@ -66,6 +76,9 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		}
 		if c.ID == "" {
 			c.ID = fmt.Sprintf("cand-%03d", i+1)
+		}
+		if p.cfg.Session != nil {
+			c.Request = p.cfg.Session.Apply(c.Request)
 		}
 		key := dedupeKey(c)
 		if seen[key] {
@@ -86,7 +99,7 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 			for idx := range jobs {
 				c := unique[idx]
 				token := fmt.Sprintf("t%d", idx+1)
-				f := p.verifyCandidate(ctx, c, token, cb)
+				f := p.verifyCandidate(ctx, c, token, cb, callbackBase)
 				findings[idx] = f
 			}
 		}()
@@ -144,7 +157,7 @@ func dedupeKey(c Candidate) string {
 	return strings.ToLower(c.Class + "|" + c.Request.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
 }
 
-func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token string, cb *CallbackServer) Finding {
+func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token string, cb *CallbackServer, callbackBase string) Finding {
 	start := time.Now()
 	f := Finding{
 		ID:          c.ID,
@@ -162,7 +175,7 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token strin
 		f.DurationMS = time.Since(start).Milliseconds()
 		return f
 	}
-	plan, err := contract.Plan(c, PlanContext{CallbackBase: cb.BaseURL(), Token: token})
+	plan, err := contract.Plan(c, PlanContext{CallbackBase: callbackBase, Token: token})
 	if err != nil {
 		f.Tier = TierCandidate
 		f.Reason = "plan: " + err.Error()
@@ -217,7 +230,21 @@ func (p *Pipeline) runAndCheck(ctx context.Context, req Request, seq string, che
 	return ev, ok, detail
 }
 
+func (p *Pipeline) client() *http.Client {
+	if p.cfg.Client != nil {
+		return p.cfg.Client
+	}
+	return &http.Client{}
+}
+
 func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
+	if len(p.cfg.AllowedHosts) > 0 {
+		u, err := url.Parse(req.URL)
+		if err != nil || !hostAllowed(u.Host, u.Hostname(), p.cfg.AllowedHosts) {
+			msg := "out of scope: " + req.URL
+			return Response{Status: 0, Body: msg}, fmt.Errorf("%s", msg)
+		}
+	}
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
 
@@ -240,12 +267,8 @@ func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
 		hreq.Header.Set("User-Agent", "proofpipe/0.1")
 	}
 
-	client := p.cfg.Client
-	if client == nil {
-		client = &http.Client{}
-	}
 	start := time.Now()
-	resp, err := client.Do(hreq)
+	resp, err := p.client().Do(hreq)
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
 		return Response{Status: 0, Body: "request error: " + err.Error(), DurationMS: dur}, err
@@ -261,6 +284,27 @@ func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
 		Body:       string(data),
 		DurationMS: dur,
 	}, nil
+}
+
+func hostAllowed(hostport, hostname string, allowed []string) bool {
+	hostport = strings.ToLower(strings.TrimSpace(hostport))
+	hostname = strings.ToLower(strings.TrimSpace(hostname))
+	for _, raw := range allowed {
+		a := strings.ToLower(strings.TrimSpace(raw))
+		if a == "" {
+			continue
+		}
+		if a == hostport || a == hostname {
+			return true
+		}
+		if strings.HasPrefix(a, "*.") {
+			suffix := a[1:] // ".example.com"
+			if strings.HasSuffix(hostname, suffix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func flattenHeaders(h http.Header) map[string]string {
