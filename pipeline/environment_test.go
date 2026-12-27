@@ -460,6 +460,16 @@ func TestEnvironmentSecretInterpolationAndStateRunner(t *testing.T) {
 	if cfgOut.StateRunner == nil {
 		t.Fatal("environment config missing state runner")
 	}
+	foundSecret := false
+	for _, v := range cfgOut.Secrets {
+		if v == "tok123" {
+			foundSecret = true
+		}
+	}
+	if !foundSecret {
+		t.Fatalf("environment config did not carry interpolated secrets: %v", cfgOut.Secrets)
+	}
+	cfgOut.OutDir = t.TempDir()
 	out, err := cfgOut.StateRunner(ctx, `printf '%s|' "$PROOFPIPE_ENV_NAME"; test -f environment.json && printf 'in-env-dir'`)
 	if err != nil {
 		t.Fatal(err)
@@ -479,6 +489,15 @@ func TestEnvironmentSecretInterpolationAndStateRunner(t *testing.T) {
 	}
 	if res.Findings[0].Tier != TierVerified {
 		t.Fatalf("tier=%s reason=%s", res.Findings[0].Tier, res.Findings[0].Reason)
+	}
+	findingsData, err := os.ReadFile(filepath.Join(cfgOut.OutDir, "findings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"tok123", "p@ss", "ckval"} {
+		if strings.Contains(string(findingsData), secret) {
+			t.Errorf("findings.json leaked interpolated secret %q", secret)
+		}
 	}
 	if err := env.Down(ctx); err != nil {
 		t.Fatal(err)

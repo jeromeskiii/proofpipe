@@ -41,6 +41,9 @@ type Environment struct {
 
 	// Dir is the resolved environment directory (not serialized).
 	Dir string `json:"-"`
+	// SecretValues holds values expanded from ${VAR} references, so evidence
+	// redaction can mask them. Not serialized.
+	SecretValues []string `json:"-"`
 }
 
 // EnvHooks are lifecycle commands for a target environment.
@@ -160,12 +163,19 @@ func LoadEnvironment(path string) (*Environment, error) {
 var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 func expandEnvRefs(s string) (string, error) {
+	return expandEnvRefsCollect(s, nil)
+}
+
+func expandEnvRefsCollect(s string, collect func(string)) (string, error) {
 	var missing string
 	out := envRefRe.ReplaceAllStringFunc(s, func(match string) string {
 		name := match[2 : len(match)-1]
 		v, ok := os.LookupEnv(name)
 		if !ok && missing == "" {
 			missing = name
+		}
+		if containing := v != "" && collect != nil; containing {
+			collect(v)
 		}
 		return v
 	})
@@ -175,9 +185,9 @@ func expandEnvRefs(s string) (string, error) {
 	return out, nil
 }
 
-func expandEnvMap(m map[string]string) error {
+func expandEnvMapCollect(m map[string]string, collect func(string)) error {
 	for k, v := range m {
-		ev, err := expandEnvRefs(v)
+		ev, err := expandEnvRefsCollect(v, collect)
 		if err != nil {
 			return err
 		}
@@ -186,21 +196,30 @@ func expandEnvMap(m map[string]string) error {
 	return nil
 }
 
-func expandEnvRequest(r *Request) error {
+func expandEnvRequestCollect(r *Request, collect func(string)) error {
 	if r == nil {
 		return nil
 	}
 	var err error
-	if r.URL, err = expandEnvRefs(r.URL); err != nil {
+	if r.URL, err = expandEnvRefsCollect(r.URL, collect); err != nil {
 		return err
 	}
-	if r.Body, err = expandEnvRefs(r.Body); err != nil {
+	if r.Body, err = expandEnvRefsCollect(r.Body, collect); err != nil {
 		return err
 	}
-	return expandEnvMap(r.Headers)
+	return expandEnvMapCollect(r.Headers, collect)
 }
 
 func (e *Environment) expandSecrets() error {
+	seen := map[string]bool{}
+	var values []string
+	collect := func(v string) {
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		values = append(values, v)
+	}
 	for _, field := range []*string{&e.BaseURL, &e.HealthURL, &e.Proxy, &e.UserAgent, &e.CallbackBaseURL} {
 		v, err := expandEnvRefs(*field)
 		if err != nil {
@@ -208,17 +227,17 @@ func (e *Environment) expandSecrets() error {
 		}
 		*field = v
 	}
-	if err := expandEnvMap(e.Headers); err != nil {
+	if err := expandEnvMapCollect(e.Headers, collect); err != nil {
 		return err
 	}
-	if err := expandEnvMap(e.Cookies); err != nil {
+	if err := expandEnvMapCollect(e.Cookies, collect); err != nil {
 		return err
 	}
-	if err := expandEnvRequest(e.Login); err != nil {
+	if err := expandEnvRequestCollect(e.Login, collect); err != nil {
 		return err
 	}
 	for i := range e.LoginChain {
-		if err := expandEnvRequest(&e.LoginChain[i].Request); err != nil {
+		if err := expandEnvRequestCollect(&e.LoginChain[i].Request, collect); err != nil {
 			return err
 		}
 	}
@@ -230,10 +249,11 @@ func (e *Environment) expandSecrets() error {
 		if h.Dir, err = expandEnvRefs(h.Dir); err != nil {
 			return err
 		}
-		if err := expandEnvMap(h.Env); err != nil {
+		if err := expandEnvMapCollect(h.Env, collect); err != nil {
 			return err
 		}
 	}
+	e.SecretValues = values
 	return nil
 }
 
@@ -667,6 +687,7 @@ func (e *Environment) ConfigFor(session *Session) (Config, error) {
 		CallbackListen:  e.CallbackListen,
 		CallbackBaseURL: e.CallbackBaseURL,
 		StateRunner:     shellStateRunner(e.Dir, hookVars(e.Dir, e.Name, e.BaseURL)),
+		Secrets:         append([]string(nil), e.SecretValues...),
 	}
 	if e.Hooks.Restore != nil {
 		cfg.BeforeChain = func(ctx context.Context) error {

@@ -18,7 +18,7 @@ func (w webContract) Class() string { return w.class }
 // WebContracts returns the v1 proof templates for HTTP/web findings.
 func WebContracts() map[string]Contract {
 	out := make(map[string]Contract)
-	for _, class := range []string{"sqli", "xss", "ssrf", "idor", "auth_bypass", "rce"} {
+	for _, class := range []string{"sqli", "xss", "stored_xss", "ssrf", "idor", "auth_bypass", "rce", "ssti", "xxe", "nosqli", "authz"} {
 		out[class] = webContract{class: class}
 	}
 	return out
@@ -210,6 +210,21 @@ func (w webContract) buildPlan(c Candidate, ctx PlanContext) (ProofPlan, error) 
 			Payload:        payload,
 			Summary:        fmt.Sprintf("trust/authorization bypass via %s=%q", c.Point, payload),
 		}, nil
+
+	case "stored_xss":
+		return planStoredXSS(c)
+
+	case "ssti":
+		return planSSTI(c)
+
+	case "nosqli":
+		return planNoSQLi(c)
+
+	case "xxe":
+		return planXXE(c, ctx)
+
+	case "authz":
+		return planAuthz(c)
 
 	case "rce":
 		payload := hintOr(c, "payload", "127.0.0.1;id")

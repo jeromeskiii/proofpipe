@@ -13,6 +13,7 @@ import (
 
 var placeholderRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.:-]+)\s*\}\}`)
 var encodedPlaceholderRe = regexp.MustCompile(`(?i)%7b%7b(.*?)%7d%7d`)
+var placeholderExprRe = regexp.MustCompile(`^(?:urlquery:)?[A-Za-z0-9_.:-]+$`)
 
 // effectiveSteps returns the candidate's chain, treating a single Request as a
 // one-step chain.
@@ -138,6 +139,45 @@ func negativeChain(c Candidate) (Chain, error) {
 }
 
 // substituteRequest replaces {{name}} placeholders in URL, headers, and body.
+type chainProbe struct {
+	name    string
+	payload string
+	mutate  bool
+	control bool
+}
+
+// probeChain builds a chain with the target step replaced by one probe step
+// per entry. Prefix steps stay before the probes; suffix steps follow them.
+func probeChain(c Candidate, steps []Step, idx int, probes []chainProbe) (Chain, error) {
+	target := steps[idx]
+	out := make([]Step, 0, len(steps)+len(probes)-1)
+	out = append(out, cloneSteps(steps[:idx])...)
+	for _, p := range probes {
+		var req Request
+		var err error
+		switch {
+		case p.mutate:
+			req, err = SetPoint(target.Request, c.Point, p.payload, false)
+		case p.control:
+			req, err = controlRequest(target.Request, c.Point, c.Hint)
+		default:
+			req = cloneRequest(target.Request)
+		}
+		if err != nil {
+			return Chain{}, err
+		}
+		st := Step{Name: p.name, Session: target.Session, Request: req}
+		if len(target.Extract) > 0 {
+			st.Extract = append([]Extract(nil), target.Extract...)
+		}
+		out = append(out, st)
+	}
+	if idx+1 < len(steps) {
+		out = append(out, cloneSteps(steps[idx+1:])...)
+	}
+	return Chain{Steps: out}, nil
+}
+
 func substituteRequest(req Request, vars map[string]string) (Request, error) {
 	out := cloneRequest(req)
 	u, err := substituteString(out.URL, vars)
@@ -180,6 +220,12 @@ func substituteString(s string, vars map[string]string) (string, error) {
 		decoded, err := url.QueryUnescape(raw)
 		if err != nil {
 			decoded = raw
+		}
+		decoded = strings.TrimSpace(decoded)
+		// Not every encoded {{...}} is a proof placeholder; leave template
+		// expressions such as {{7*7}} for the target application.
+		if !placeholderExprRe.MatchString(decoded) {
+			continue
 		}
 		matches = append(matches, placeholder{start: m[0], end: m[1], expr: decoded, encoded: true})
 	}

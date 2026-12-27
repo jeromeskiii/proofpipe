@@ -13,24 +13,30 @@ import (
 
 // Check kinds.
 const (
-	CheckStatusEq         = "status_eq"
-	CheckStatusIn         = "status_in"
-	CheckBodyContains     = "body_contains"
-	CheckBodyNotContains  = "body_not_contains"
-	CheckBodyRegex        = "body_regex"
-	CheckBodyNotRegex     = "body_not_regex"
-	CheckCallbackHit      = "callback_hit"
-	CheckCallbackNotHit   = "callback_not_hit"
-	CheckBodyDiffersFrom  = "body_differs_from"
-	CheckBodyEqualsFrom   = "body_equals_from"
-	CheckDurationDeltaGte = "duration_delta_gte"
-	CheckDurationDeltaLt  = "duration_delta_lt"
-	CheckHeaderEquals     = "header_equals"
-	CheckHeaderContains   = "header_contains"
-	CheckJSONPathEquals   = "json_path_equals"
-	CheckJSONPathContains = "json_path_contains"
-	CheckStateContains    = "state_contains"
-	CheckStateNotContains = "state_not_contains"
+	CheckStatusEq            = "status_eq"
+	CheckStatusIn            = "status_in"
+	CheckBodyContains        = "body_contains"
+	CheckBodyNotContains     = "body_not_contains"
+	CheckBodyRegex           = "body_regex"
+	CheckBodyNotRegex        = "body_not_regex"
+	CheckCallbackHit         = "callback_hit"
+	CheckCallbackNotHit      = "callback_not_hit"
+	CheckBodyDiffersFrom     = "body_differs_from"
+	CheckBodyEqualsFrom      = "body_equals_from"
+	CheckStatusDiffersFrom   = "status_differs_from"
+	CheckStatusEqualsFrom    = "status_equals_from"
+	CheckResponseDiffersFrom = "response_differs_from"
+	CheckResponseEqualsFrom  = "response_equals_from"
+	CheckHeaderDiffersFrom   = "header_differs_from"
+	CheckHeaderEqualsFrom    = "header_equals_from"
+	CheckDurationDeltaGte    = "duration_delta_gte"
+	CheckDurationDeltaLt     = "duration_delta_lt"
+	CheckHeaderEquals        = "header_equals"
+	CheckHeaderContains      = "header_contains"
+	CheckJSONPathEquals      = "json_path_equals"
+	CheckJSONPathContains    = "json_path_contains"
+	CheckStateContains       = "state_contains"
+	CheckStateNotContains    = "state_not_contains"
 )
 
 // EvalChecks returns true only if every check passes. Checks evaluate against
@@ -93,7 +99,11 @@ func EvalChecks(checks []Check, exec *chainExecution, cb *CallbackServer, cbMark
 
 func isCrossStepCheck(kind string) bool {
 	switch kind {
-	case CheckBodyDiffersFrom, CheckBodyEqualsFrom, CheckDurationDeltaGte, CheckDurationDeltaLt:
+	case CheckBodyDiffersFrom, CheckBodyEqualsFrom,
+		CheckStatusDiffersFrom, CheckStatusEqualsFrom,
+		CheckResponseDiffersFrom, CheckResponseEqualsFrom,
+		CheckHeaderDiffersFrom, CheckHeaderEqualsFrom,
+		CheckDurationDeltaGte, CheckDurationDeltaLt:
 		return true
 	default:
 		return false
@@ -116,6 +126,56 @@ func evalCrossStepCheck(c Check, a, b Response) (bool, string) {
 			return true, ""
 		}
 		return false, fmt.Sprintf("body differs from step %q", c.OtherStep)
+	case CheckStatusDiffersFrom, CheckStatusEqualsFrom:
+		same := a.Status == b.Status
+		if c.Kind == CheckStatusDiffersFrom {
+			if !same {
+				return true, ""
+			}
+			return false, fmt.Sprintf("status matches step %q (%d)", c.OtherStep, a.Status)
+		}
+		if same {
+			return true, ""
+		}
+		return false, fmt.Sprintf("status %d differs from step %q (%d)", a.Status, c.OtherStep, b.Status)
+	case CheckResponseDiffersFrom, CheckResponseEqualsFrom:
+		ab := normalizeBodyForCompare(a.Body, c.Ignore)
+		bb := normalizeBodyForCompare(b.Body, c.Ignore)
+		same := a.Status == b.Status && ab == bb
+		if c.Kind == CheckResponseDiffersFrom {
+			if !same {
+				return true, ""
+			}
+			return false, fmt.Sprintf("response matches step %q", c.OtherStep)
+		}
+		if same {
+			return true, ""
+		}
+		return false, fmt.Sprintf("response differs from step %q", c.OtherStep)
+	case CheckHeaderDiffersFrom, CheckHeaderEqualsFrom:
+		name := strings.TrimSpace(c.Target)
+		if name == "" {
+			return false, fmt.Sprintf("%s: target header is empty", c.Kind)
+		}
+		av, aok := responseHeaderValue(a, name)
+		bv, bok := responseHeaderValue(b, name)
+		same := aok == bok && (!aok || av == bv)
+		if c.Kind == CheckHeaderDiffersFrom {
+			if !same {
+				return true, ""
+			}
+			return false, fmt.Sprintf("header %q matches step %q", name, c.OtherStep)
+		}
+		if same {
+			return true, ""
+		}
+		if !aok {
+			return false, fmt.Sprintf("header %q missing on first response", name)
+		}
+		if !bok {
+			return false, fmt.Sprintf("header %q missing on step %q", name, c.OtherStep)
+		}
+		return false, fmt.Sprintf("header %q differs from step %q", name, c.OtherStep)
 	case CheckDurationDeltaGte, CheckDurationDeltaLt:
 		threshold, err := strconv.ParseInt(strings.TrimSpace(c.Value), 10, 64)
 		if err != nil || threshold < 0 {
@@ -140,6 +200,14 @@ func evalCrossStepCheck(c Check, a, b Response) (bool, string) {
 // normalizeBodyForCompare removes probe payload strings (and common escaped
 // forms) before comparing two bodies, so merely reflecting the payload cannot
 // satisfy a boolean differential check.
+func responseHeaderValue(resp Response, name string) (string, bool) {
+	k := headerKey(resp.Headers, name)
+	if k == "" {
+		return "", false
+	}
+	return resp.Headers[k], true
+}
+
 func normalizeBodyForCompare(body string, ignore []string) string {
 	if len(ignore) == 0 {
 		return strings.TrimSpace(body)

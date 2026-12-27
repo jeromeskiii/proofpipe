@@ -247,33 +247,11 @@ func sqliQuoteAndComment(c Candidate, orig string) (quote, comment string) {
 }
 
 func sqliProbeChain(c Candidate, steps []Step, idx int, probes []sqliProbe) (Chain, error) {
-	target := steps[idx]
-	out := make([]Step, 0, len(steps)+len(probes)-1)
-	out = append(out, cloneSteps(steps[:idx])...)
-	for _, p := range probes {
-		var req Request
-		var err error
-		switch {
-		case p.mutate:
-			req, err = SetPoint(target.Request, c.Point, p.payload, false)
-		case p.control:
-			req, err = controlRequest(target.Request, c.Point, c.Hint)
-		default:
-			req = cloneRequest(target.Request)
-		}
-		if err != nil {
-			return Chain{}, err
-		}
-		st := Step{Name: p.name, Session: target.Session, Request: req}
-		if len(target.Extract) > 0 {
-			st.Extract = append([]Extract(nil), target.Extract...)
-		}
-		out = append(out, st)
+	generic := make([]chainProbe, len(probes))
+	for i, p := range probes {
+		generic[i] = chainProbe{name: p.name, payload: p.payload, mutate: p.mutate, control: p.control}
 	}
-	if idx+1 < len(steps) {
-		out = append(out, cloneSteps(steps[idx+1:])...)
-	}
-	return Chain{Steps: out}, nil
+	return probeChain(c, steps, idx, generic)
 }
 
 func sqliDialect(c Candidate) string {

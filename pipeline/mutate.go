@@ -21,8 +21,8 @@ func cloneRequest(r Request) Request {
 func splitPoint(point string) (loc, name string, err error) {
 	idx := strings.Index(point, ":")
 	if idx < 0 {
-		if point == "path" {
-			return "path", "", nil
+		if point == "path" || point == "body" {
+			return point, "", nil
 		}
 		return "", "", fmt.Errorf("point %q must be <query|header|cookie|body|json|path>[:<name>]", point)
 	}
@@ -87,6 +87,14 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 		}
 		return out, nil
 	case "body":
+		if name == "" {
+			if remove {
+				out.Body = ""
+			} else {
+				out.Body = value
+			}
+			return out, nil
+		}
 		ct := headerValue(out.Headers, "Content-Type")
 		if ct != "" && !strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded") {
 			return Request{}, fmt.Errorf("body point requires application/x-www-form-urlencoded, got %q", ct)
@@ -170,6 +178,9 @@ func PointValue(req Request, point string) (value string, exists bool, err error
 		val, ok := cookieHeaderValue(existing, name)
 		return val, ok, nil
 	case "body":
+		if name == "" {
+			return req.Body, true, nil
+		}
 		vals, err := url.ParseQuery(req.Body)
 		if err != nil {
 			return "", false, fmt.Errorf("parse form body: %w", err)
@@ -366,6 +377,12 @@ func formatJSONPointValue(v any) (string, error) {
 }
 
 func coerceJSONPointValue(raw string, existing any) any {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if v, ok := parseJSONRawValue(trimmed); ok {
+			return v
+		}
+	}
 	switch existing.(type) {
 	case json.Number:
 		if n, ok := parseJSONNumber(raw); ok {
@@ -388,6 +405,19 @@ func coerceJSONPointValue(raw string, existing any) any {
 		}
 	}
 	return raw
+}
+
+func parseJSONRawValue(raw string) (any, bool) {
+	if !json.Valid([]byte(raw)) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	return v, true
 }
 
 func parseJSONNumber(raw string) (json.Number, bool) {

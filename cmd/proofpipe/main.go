@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -40,7 +41,7 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
 }
 
@@ -52,12 +53,18 @@ Usage:
   proofpipe import --har traffic.har --class sqli --point query:q [--url-substr /search]
   proofpipe import --har flow.har --chain --extract '#1:token=...' --class idor --point query:id
   proofpipe import --raw request.txt --base-url https://target.test --class xss --point query:q
-  proofpipe verify --input candidates.json [--env environments/demo] [--session session.json]
+  proofpipe verify --input candidates.json [--env environments/demo] [--session session.json] [--fail-on-unverified]
   proofpipe env up|down|status <envdir>
   proofpipe metrics --run runs/demo
 
+Exit codes:
+  0  success (or all findings verified when --fail-on-unverified is set)
+  1  runtime/config error
+  2  usage error
+  3  --fail-on-unverified and at least one finding is not verified
+
 Commands:
-  demo     start the local vulnerable app, run all 7 contracts end to end
+  demo     start the local vulnerable app and run the demo proof suite
   import   turn captured HAR traffic or a raw HTTP request into candidates
   env      manage a reusable per-target environment (lifecycle, session cache, recipes)
   verify   verify candidates against live targets (optionally via --env)
@@ -97,19 +104,36 @@ func runDemo(args []string) error {
 }
 
 type verifyOpts struct {
-	input          string
-	out            string
-	recipeDir      string
-	sessionPath    string
-	headers        []string
-	workers        int
-	timeout        time.Duration
-	insecure       bool
-	proxy          string
-	allowed        []string
-	callbackListen string
-	callbackURL    string
-	envPath        string
+	input            string
+	out              string
+	recipeDir        string
+	sessionPath      string
+	headers          []string
+	workers          int
+	timeout          time.Duration
+	insecure         bool
+	noRedact         bool
+	failOnUnverified bool
+	proxy            string
+	allowed          []string
+	callbackListen   string
+	callbackURL      string
+	envPath          string
+}
+
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e *exitError) Error() string { return e.msg }
+
+func exitCode(err error) int {
+	var ee *exitError
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	return 1
 }
 
 func runVerify(args []string) error {
@@ -124,6 +148,8 @@ func runVerify(args []string) error {
 	var headerFlags stringList
 	fs.Var(&headerFlags, "header", "extra default header 'Name: value' (repeatable)")
 	fs.BoolVar(&opts.insecure, "insecure", false, "skip TLS verification (self-signed targets)")
+	fs.BoolVar(&opts.noRedact, "no-redact", false, "do not redact sensitive headers/secrets in stored evidence")
+	fs.BoolVar(&opts.failOnUnverified, "fail-on-unverified", false, "exit 3 if any finding is not verified")
 	fs.StringVar(&opts.proxy, "proxy", "", "HTTP proxy URL for replays, e.g. http://127.0.0.1:8080")
 	scope := fs.String("scope", "", "comma-separated allowed hosts, e.g. target.test,*.target.test")
 	fs.StringVar(&opts.callbackListen, "callback-listen", "", "address for the local SSRF callback listener (default 127.0.0.1:0)")
@@ -190,12 +216,13 @@ func verifyStandalone(ctx context.Context, candidates []pipeline.Candidate, opts
 		AllowedHosts:    opts.allowed,
 		CallbackListen:  callbackListen,
 		CallbackBaseURL: opts.callbackURL,
+		NoRedact:        opts.noRedact,
 	}).Run(ctx, candidates)
 	if err != nil {
 		return err
 	}
 	printResult(res)
-	return nil
+	return verifyGate(res, opts.failOnUnverified)
 }
 
 func verifyWithEnv(ctx context.Context, candidates []pipeline.Candidate, opts verifyOpts) error {
@@ -274,12 +301,31 @@ func verifyWithEnv(ctx context.Context, candidates []pipeline.Candidate, opts ve
 		cfg.RunID = pipeline.NewRunID()
 		cfg.OutDir = filepath.Join(env.Dir, "runs", cfg.RunID)
 	}
+	if opts.noRedact {
+		cfg.NoRedact = true
+	}
 	res, err := pipeline.New(cfg).Run(ctx, candidates)
 	if err != nil {
 		return err
 	}
 	printResult(res)
-	return nil
+	return verifyGate(res, opts.failOnUnverified)
+}
+
+func verifyGate(res *pipeline.RunResult, fail bool) error {
+	if !fail || res == nil {
+		return nil
+	}
+	unverified := 0
+	for _, f := range res.Findings {
+		if f.Tier != pipeline.TierVerified {
+			unverified++
+		}
+	}
+	if unverified == 0 {
+		return nil
+	}
+	return &exitError{code: 3, msg: fmt.Sprintf("%d finding(s) not verified", unverified)}
 }
 
 func runEnv(args []string) error {
@@ -381,7 +427,7 @@ func runImport(args []string) error {
 	harPath := fs.String("har", "", "HAR file (browser devtools or proxy export)")
 	rawPath := fs.String("raw", "", "raw HTTP request file (Burp 'Copy request' / netcat capture)")
 	baseURL := fs.String("base-url", "", "base URL for relative request targets in --raw")
-	class := fs.String("class", "", "vulnerability class: sqli, xss, ssrf, idor, auth_bypass, rce")
+	class := fs.String("class", "", "vulnerability class: sqli, xss, stored_xss, ssrf, idor, auth_bypass, rce, ssti, xxe, nosqli, authz")
 	point := fs.String("point", "", "injection point, e.g. query:q or header:X-Forwarded-For")
 	urlSubstr := fs.String("url-substr", "", "only import HAR entries whose URL contains this")
 	id := fs.String("id", "", "candidate ID (default derived from request)")

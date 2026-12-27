@@ -21,8 +21,10 @@ const maxResponseBytes = 2 << 20 // 2 MiB
 
 // Pipeline runs web proofs with a bounded worker pool.
 type Pipeline struct {
-	cfg       Config
-	contracts map[string]Contract
+	cfg         Config
+	contracts   map[string]Contract
+	contractsMu sync.RWMutex
+	registerErr error
 }
 
 // New builds a pipeline with defaults applied.
@@ -33,12 +35,47 @@ func New(cfg Config) *Pipeline {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
-	return &Pipeline{cfg: cfg, contracts: WebContracts()}
+	p := &Pipeline{cfg: cfg, contracts: WebContracts()}
+	for _, c := range cfg.Contracts {
+		if err := p.Register(c); err != nil {
+			p.registerErr = err
+			break
+		}
+	}
+	return p
+}
+
+// Register adds or overrides a proof contract by class name.
+func (p *Pipeline) Register(c Contract) error {
+	if c == nil {
+		return fmt.Errorf("contract is nil")
+	}
+	class := strings.ToLower(strings.TrimSpace(c.Class()))
+	if class == "" {
+		return fmt.Errorf("contract class is empty")
+	}
+	p.contractsMu.Lock()
+	defer p.contractsMu.Unlock()
+	if p.contracts == nil {
+		p.contracts = map[string]Contract{}
+	}
+	p.contracts[class] = c
+	return nil
+}
+
+func (p *Pipeline) contractFor(class string) (Contract, bool) {
+	p.contractsMu.RLock()
+	defer p.contractsMu.RUnlock()
+	c, ok := p.contracts[class]
+	return c, ok
 }
 
 // Run verifies candidates, dedupes them, and writes findings, metrics, and
 // recipes into the run directory.
 func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult, error) {
+	if p.registerErr != nil {
+		return nil, p.registerErr
+	}
 	started := time.Now().UTC()
 	runID := strings.TrimSpace(p.cfg.RunID)
 	if runID == "" {
@@ -145,6 +182,11 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		findings[i].ID = id
 	}
 
+	if !p.cfg.NoRedact {
+		for i := range findings {
+			redactFinding(&findings[i], p.cfg.Secrets)
+		}
+	}
 	finished := time.Now().UTC()
 	metrics := buildMetrics(runID, started, finished, candidates, unique, deduped, findings)
 	recipes, err := p.updateRecipes(outDir, findings, finished)
@@ -200,7 +242,7 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, cb *Callbac
 		Stack:       c.Stack,
 		Point:       c.Point,
 	}
-	contract, ok := p.contracts[c.Class]
+	contract, ok := p.contractFor(c.Class)
 	if !ok {
 		f.Tier = TierCandidate
 		f.Reason = fmt.Sprintf("unsupported class %q", c.Class)

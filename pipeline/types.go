@@ -100,8 +100,8 @@ type Check struct {
 	// final response of the chain.
 	Step string `json:"step,omitempty"`
 	// OtherStep selects the comparison step for cross-step checks such as
-	// body_differs_from, body_equals_from, duration_delta_gte, and
-	// duration_delta_lt.
+	// body/status/response/header_differs_from/_equals_from and
+	// duration_delta_gte/duration_delta_lt.
 	OtherStep string `json:"other_step,omitempty"`
 	// Ignore lists probe payload strings to normalize out of bodies before a
 	// body comparison (including common URL/HTML/JSON escaped variants).
@@ -220,4 +220,12 @@ type Config struct {
 	// StateRunner executes hint.state_command probes for server-side state
 	// assertions. Nil runs commands with sh -c in the current directory.
 	StateRunner StateRunner
+	// Secrets are additional sensitive values to mask in persisted evidence.
+	Secrets []string
+	// NoRedact disables default evidence redaction of sensitive headers and
+	// Secrets.
+	NoRedact bool
+	// Contracts registers additional or overriding proof contracts. Built-in
+	// web contracts remain available unless overridden by class.
+	Contracts []Contract
 }
