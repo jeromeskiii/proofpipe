@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -258,5 +259,122 @@ func TestImportMapsSQLiTechniqueHints(t *testing.T) {
 		if got := c.Hint[k]; got != want {
 			t.Errorf("hint %s = %q, want %q", k, got, want)
 		}
+	}
+}
+
+// The error check must key off database error text. A product name on its own
+// ("Powered by SQLite", "MySQL") is not evidence of an injection, and matching
+// it would make the negative control trip on the untouched baseline page.
+func TestSQLiErrorPatternRequiresErrorContext(t *testing.T) {
+	re, err := regexp.Compile(sqlErrorPattern)
+	if err != nil {
+		t.Fatalf("sqlErrorPattern does not compile: %v", err)
+	}
+	benign := []string{
+		"<html><body>Search results</body><footer>Powered by SQLite</footer></html>",
+		"Powered by MySQL",
+		"MySQL 8.0 Community Server",
+		"Running on PostgreSQL 14.2 (Ubuntu)",
+		"ODBC driver 18.1 installed",
+		"Server: MariaDB/10.6",
+		"Postgres",
+		"mysql",
+		"sqlite3",
+		"odbc",
+		"SQL Server",
+		"this page uses sql",
+		"Documentation for the oracle",
+		"<p>Connections</p><p>MySQL</p><p>Errors</p>",
+	}
+	for _, body := range benign {
+		if re.MatchString(body) {
+			t.Errorf("product name without error context matched the SQL error pattern: %q", body)
+		}
+	}
+	errored := []string{
+		`SQL error: unrecognized token: "'"`,
+		`sqlite3.OperationalError: near "widget'": syntax error`,
+		"SQLite3::SQLException: unrecognized token",
+		"SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax",
+		"ORA-01756: quoted string not properly terminated",
+		`PG::SyntaxError: ERROR:  syntax error at or near "x"`,
+		`PG::UndefinedColumn: ERROR:  column "x" does not exist`,
+		"You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version",
+		"java.sql.SQLSyntaxErrorException: near \"x\"",
+		"[Microsoft][ODBC SQL Server Driver][SQL Server]Incorrect syntax near 'x'",
+		"SQLite Error: no such table: items",
+		"MySQLSyntaxErrorException",
+		"org.sqlite.SQLiteException",
+		"SqliteError: near \"x\": syntax error",
+		"SQLITE_ERROR: near \"x\"",
+		"psycopg2.errors.SyntaxError: syntax error at or near \"x\"",
+		"mysqli_sql_exception: syntax error",
+		"mysql_fetch_array() expects parameter 1 to be resource, boolean given",
+		"microsoft odbc driver error",
+		"Microsoft SQL Server error 4060",
+		"ORA-00933: SQL command not properly ended",
+		"Unclosed quotation mark after the character string ''.",
+		"Ambiguous column name 'x' in field list",
+		`near "widget'": no such column: x`,
+		`PSQLException: ERROR: unterminated quoted string at or near "x"`,
+	}
+	for _, body := range errored {
+		if !re.MatchString(body) {
+			t.Errorf("database error text did not match the SQL error pattern: %q", body)
+		}
+	}
+}
+
+// A real error-based SQLi must still verify when the baseline page advertises
+// the database product in a footer: the control must not match the error
+// pattern, otherwise the finding is demoted to "reproduced" forever.
+func TestSQLiErrorProofVerifiesWithProductNameFooter(t *testing.T) {
+	for _, footer := range []string{"Powered by SQLite", "Powered by MySQL", "Database: PostgreSQL"} {
+		t.Run(footer, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := "<html><body>Search results</body><footer>" + footer + "</footer></html>"
+				if strings.Contains(r.URL.Query().Get("q"), "'") {
+					body = `<html><body>sqlite3.OperationalError: near "x": syntax error</body><footer>` + footer + `</footer></html>`
+				}
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			cand := Candidate{
+				ID: "err", Class: "sqli", Title: "error sqli", Point: "query:q",
+				Request: Request{Method: "GET", URL: srv.URL + "/search?q=widget"},
+			}
+			res, err := New(Config{OutDir: t.TempDir(), Workers: 1, Timeout: 2 * time.Second}).Run(context.Background(), []Candidate{cand})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := res.Findings[0]
+			if f.Tier != TierVerified {
+				t.Fatalf("error sqli with %q footer: want verified, got %s (%s)", footer, f.Tier, f.Reason)
+			}
+		})
+	}
+}
+
+// The control still has teeth: when the baseline page always shows a database
+// error, the effect is not caused by the injection and the finding must stay
+// demoted to "reproduced".
+func TestSQLiErrorProofDemotesConstantErrorPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`sqlite3.OperationalError: near "x": syntax error`))
+	}))
+	defer srv.Close()
+
+	cand := Candidate{
+		ID: "err", Class: "sqli", Title: "error sqli", Point: "query:q",
+		Request: Request{Method: "GET", URL: srv.URL + "/search?q=widget"},
+	}
+	res, err := New(Config{OutDir: t.TempDir(), Workers: 1, Timeout: 2 * time.Second}).Run(context.Background(), []Candidate{cand})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Findings[0]
+	if f.Tier != TierReproduced {
+		t.Fatalf("constant error page should stay reproduced, got %s (%s)", f.Tier, f.Reason)
 	}
 }

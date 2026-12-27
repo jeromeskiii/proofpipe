@@ -5,9 +5,49 @@ import (
 	"strings"
 )
 
-// sqlErrorPattern recognizes common database error messages that prove an
-// injected quote broke out of the query.
-const sqlErrorPattern = `(?i)(unrecognized token|syntax error|sql syntax|sqlstate|sql exception|sqlexception|sqlite|ora-[0-9]{5}|mysql|postgres|pg::|odbc|unterminated (quoted )?string|quoted string not properly terminated|sql command not properly ended|invalid query)`
+// sqlErrorProduct names database products that may appear in an error message.
+// A product name alone is never evidence of an injection, so every product
+// alternative below has to be followed by an error word.
+const sqlErrorProduct = `(?:sqlite|mysql|mariadb|postgres(?:ql)?|odbc|oracle|mssql|sql server)`
+
+// sqlErrorPattern recognizes database error messages that prove an injected
+// quote broke out of the query.
+//
+// A bare product name proves nothing: a page advertising "Powered by SQLite" or
+// "MySQL 8" satisfies the error check, and the untouched baseline page then
+// satisfies the negative control as well, so the finding sits at "reproduced"
+// forever and can never verify. Product names are therefore only accepted next
+// to an error word (sqlite3.OperationalError, PG::SyntaxError,
+// MySQLSyntaxErrorException); the remaining alternatives are error text that
+// stands on its own.
+const sqlErrorPattern = `(?i)(` +
+	// Error text that stands on its own.
+	`unrecognized token|` +
+	`syntax error|` +
+	`sql syntax|` +
+	`sqlstate|` +
+	`sql exception|` +
+	`sqlexception|` +
+	`invalid query|` +
+	`invalid object name|` +
+	// Dialect-specific error text.
+	`ora-[0-9]{5}|` + // Oracle
+	`pls-[0-9]{5}|` + // Oracle PL/SQL
+	`unterminated (quoted )?string|` + // PostgreSQL
+	`quoted string not properly terminated|` + // MySQL
+	`sql command not properly ended|` + // Oracle
+	`incorrect syntax near|` + // SQL Server
+	`unclosed quotation mark|` + // SQL Server
+	`no such (table|column):|` + // SQLite
+	`ambiguous column name|` + // SQLite
+	`near "[^"]*":|` + // SQLite
+	`\[microsoft\]\[odbc|` + // SQL Server ODBC driver banner
+	`sql[a-z]*error|` + // SQLSyntaxErrorException
+	// Product names, each requiring an adjacent error word.
+	sqlErrorProduct + `[ \t.:_0-9]{0,3}(?:[a-z0-9_]+[ \t.:_0-9]{0,2})?(?:error|exception)|` +
+	`pg::[a-z]*(?:error|exception|invalid|unknown|undefined|failure)|` + // PostgreSQL class names
+	`mysql_[a-z_]+\(\) expects` + // mysql_fetch_array() expects parameter 1
+	`)`
 
 type webContract struct {
 	class string

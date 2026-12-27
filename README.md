@@ -31,7 +31,7 @@ Expected demo funnel: `candidates=9 verified=9 reproduced=0 flaky=0 unverified=0
 
 | Class | Default positive payload | Positive check | Negative control |
 | --- | --- | --- | --- |
-| `sqli` (error) | `'` (override `hint.payload`) | SQL error regex in body | original request, no SQL error |
+| `sqli` (error) | `'` (override `hint.payload`) | SQL error text in body (product names alone do not count) | original request, no SQL error text |
 | `sqli` (boolean) | derived true/false condition probes | 200 + bodies differ after stripping probe payloads | baseline bodies equal |
 | `sqli` (time) | dialect sleep payload | delay delta >= threshold vs in-chain baseline | baseline delay delta < threshold |
 | `xss` | `<svg/onload=alert(1)>` | 200 + raw payload in body | original request, payload absent |
@@ -57,6 +57,7 @@ SSRF callback checks are scoped per attempt using a callback log mark and a uniq
 
 Select the proof mode with `hint.technique`: `error` (default), `boolean`, or `time`.
 
+- **Error-based** (default): sends the breakout quote `'` (override with `hint.payload`) and requires the response body to match a database error pattern, while the untouched baseline request must not match it. The pattern keys on error text, not on product names: `syntax error`, `unrecognized token`, `SQLSTATE`, `ORA-01756`, `near "...":`, `sqlite3.OperationalError`, `PG::SyntaxError`, `MySQLSyntaxErrorException`, and similar are matched, but a bare product name such as "Powered by SQLite" or "MySQL 8" is not. A product name has to sit next to an error word (`sqlite3.OperationalError`, `PostgreSQL error`) to count, so a page that advertises its database in a footer does not trip the control and demote the finding to `reproduced`.
 - **Boolean-based:** builds paired true/false probes from the captured value (`widget' AND 1=1-- ` / `widget' AND 1=2-- `). Override with `hint.true_payload` and `hint.false_payload`; `hint.quote` changes the breakout quote (numeric captured values skip the quote automatically; use `"none"` to force none), and `hint.comment` overrides the default `-- `. The positive chain runs true then false and requires status 200 for both plus differing bodies after stripping rendered probe payloads (raw, URL-escaped, HTML-escaped, and JSON-escaped forms), so reflection alone does not verify. The negative control repeats the baseline request twice and requires equal bodies.
 - **Time-based:** builds a dialect sleep payload from `hint.dialect` (or infers it from `stack` for `sqlite`, `mysql`, `postgres`, `mssql`, and `oracle`), or uses `hint.time_payload` / `hint.delay_payload` verbatim. `hint.delay_ms` defaults to `1000`; the timing threshold defaults to 60% of the delay (minimum 50ms) and can be overridden with `hint.delay_threshold_ms`. The positive chain runs a baseline request then the delayed request and requires a duration delta at or above the threshold; the negative control requires the baseline delta to stay below it. The demo SQLite app registers a `sleep(seconds)` UDF; real SQLite targets without `sleep()` should supply `hint.time_payload`.
 
