@@ -1,0 +1,12 @@
+{
+  "name": "demo",
+  "base_url": "http://127.0.0.1:18080",
+  "health_url": "http://127.0.0.1:18080/health",
+  "health_timeout": "10s",
+  "allowed_hosts": ["127.0.0.1"],
+  "hooks": {
+    "start": {
+      "command": "python3 -u ../../demo/vulnapp.py --port 18080"
+    }
+  }
+}

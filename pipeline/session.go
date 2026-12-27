@@ -22,6 +22,7 @@ type Session struct {
 	Cookies   map[string]string `json:"cookies,omitempty"`
 	UserAgent string            `json:"user_agent,omitempty"`
 	Login     *Request          `json:"login,omitempty"`
+	UpdatedAt string            `json:"updated_at,omitempty"`
 }
 
 // LoadSession reads a session JSON file.
@@ -117,7 +118,44 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 		s.Cookies[ck.Name] = ck.Value
 	}
 	rj.mu.Unlock()
+	s.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	return nil
+}
+
+// MergeSessions returns a copy of base with over layered on top. Either may be
+// nil.
+func MergeSessions(base, over *Session) *Session {
+	out := &Session{}
+	copyInto := func(s *Session) {
+		if s == nil {
+			return
+		}
+		if out.Headers == nil && len(s.Headers) > 0 {
+			out.Headers = map[string]string{}
+		}
+		for k, v := range s.Headers {
+			out.Headers[k] = v
+		}
+		if out.Cookies == nil && len(s.Cookies) > 0 {
+			out.Cookies = map[string]string{}
+		}
+		for k, v := range s.Cookies {
+			out.Cookies[k] = v
+		}
+		if s.UserAgent != "" {
+			out.UserAgent = s.UserAgent
+		}
+		if s.Login != nil {
+			req := *s.Login
+			out.Login = &req
+		}
+		if s.UpdatedAt != "" {
+			out.UpdatedAt = s.UpdatedAt
+		}
+	}
+	copyInto(base)
+	copyInto(over)
+	return out
 }
 
 // Apply merges the session's default headers and cookies into a request

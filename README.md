@@ -144,6 +144,72 @@ proofpipe verify --input candidates.json \
 
 The tunnel must forward `/cb/<token>` paths to the local listener; callback hits are still detected locally and scoped per replay.
 
+## Per-target environments
+
+An environment is a directory that bundles target config, lifecycle hooks, auth cache, recipes, and runs:
+
+```
+environments/demo/
+  environment.json   # target config + hooks (checked in)
+  session.json       # cached login cookies (auto-managed)
+  state.json         # up/down + recorded PID (auto-managed)
+  recipes.json       # verified recipes for this target
+  target.log         # stdout/stderr of the started target
+  runs/<run-id>/     # findings.json, metrics.json
+```
+
+```json
+{
+  "name": "demo",
+  "base_url": "http://127.0.0.1:18080",
+  "health_url": "http://127.0.0.1:18080/health",
+  "health_timeout": "10s",
+  "allowed_hosts": ["127.0.0.1"],
+  "headers": { "Authorization": "Bearer ..." },
+  "cookies": { "sid": "..." },
+  "login": {
+    "method": "POST",
+    "url": "/login",
+    "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+    "body": "username=alice&password=secret"
+  },
+  "insecure": false,
+  "proxy": "",
+  "timeout": "10s",
+  "session_ttl": "1h",
+  "workers": 4,
+  "callback_listen": "127.0.0.1:0",
+  "callback_url": "",
+  "hooks": {
+    "setup":    { "command": "seed-db.sh", "timeout": "30s" },
+    "start":    { "command": "python3 -u ../../demo/vulnapp.py --port 18080" },
+    "snapshot": { "command": "snapshot-db.sh" },
+    "restore":  { "command": "restore-db.sh" },
+    "teardown": { "command": "docker compose down" }
+  }
+}
+```
+
+**What the environment owns**
+
+- **Relative URLs:** candidate `request.url` and `chain[].request.url` starting with `/` resolve against `base_url`.
+- **Scope:** `allowed_hosts` defaults to the `base_url` host when omitted, so off-target requests are demoted before sending.
+- **Auth cache:** `login` (relative URLs resolve against `base_url`) runs once; cookies are saved to `session.json` with `updated_at`. Later runs reuse the cache until `session_ttl` expires, then log in again. Env headers/cookies are merged into every step.
+- **Lifecycle hooks:** `setup` runs from cold before `start`; `start` launches a long-running target in its own process group (stdout/stderr go to `target.log`, which is included in failure errors); health waits on `health_url` (2xx/3xx) or `base_url` (any HTTP response when no health URL).
+- **Snapshots:** `snapshot` runs once after setup/start/login. `restore` runs before **every chain attempt** (each positive replay and the negative control), giving each proof a clean target state. With `restore` configured, workers default to 1 unless `workers` is set explicitly.
+- **Durable state:** verified recipes and run outputs live in the environment directory, not a throwaway run folder.
+
+**CLI**
+
+```bash
+proofpipe env up environments/demo      # setup + start + health + login + snapshot, stays warm
+proofpipe env status environments/demo  # status, health, session cache, recipes, run count
+proofpipe verify --env environments/demo --input examples/env-candidates.json
+proofpipe env down environments/demo    # kill recorded process group + teardown hook
+```
+
+`verify --env` reuses a warm environment (`env up`) and leaves it running. If the environment is cold, `verify --env` brings it up for the run and tears it down afterwards. Run output defaults to `environments/<name>/runs/<run-id>/`; flags like `--workers`, `--timeout`, `--scope`, `--proxy`, `--session`, and `--header` override the environment for that run.
+
 ## Candidate input for live targets
 
 ```json
@@ -180,18 +246,18 @@ go run ./cmd/proofpipe metrics --run runs/verify
 - `pipeline/contracts_web.go` - per-class proof templates.
 - `pipeline/verifier.go` - dedupe, worker pool, chain execution, tiers, evidence/funnel/recipes, scope guard.
 - `pipeline/chain.go` - chain planning, placeholder substitution, extraction rules, step-selection helpers.
+- `pipeline/environment.go` - per-target environment loading, lifecycle hooks, health checks, session cache, recipes/runs layout.
 - `pipeline/session.go` - session headers/cookies and one-shot login bootstrap.
 - `pipeline/har.go` - HAR and raw HTTP request import into candidates.
 - `pipeline/httpclient.go` - replay client with `--insecure` and `--proxy` support.
 - `pipeline/callback.go` - local callback listener for SSRF proofs.
 - `pipeline/demo.go` - demo target launcher and demo candidates.
-- `cmd/proofpipe/main.go` - `demo`, `import`, `verify`, `metrics`.
+- `cmd/proofpipe/main.go` - `demo`, `import`, `env`, `verify`, `metrics`.
 - `demo/vulnapp.py` - intentionally vulnerable target for the demo/tests.
 
 ## Deliberately next
 
 - Login steps inside chains (CSRF/nonce extraction for the login request itself).
-- Reusable per-target environments: seeded data, cached sessions, snapshot/restore, warm pool.
 - More payloads per class (boolean/time-blind SQLi, stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
 - Persistent recipe library across runs (`--recipes`) and proof throughput per dollar.
 - Control assertions on server-side state (DB rows, logs) where available.

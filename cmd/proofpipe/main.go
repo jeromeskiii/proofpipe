@@ -27,6 +27,8 @@ func main() {
 		err = runVerify(os.Args[2:])
 	case "import":
 		err = runImport(os.Args[2:])
+	case "env":
+		err = runEnv(os.Args[2:])
 	case "metrics":
 		err = runMetrics(os.Args[2:])
 	case "help", "-h", "--help":
@@ -50,13 +52,15 @@ Usage:
   proofpipe import --har traffic.har --class sqli --point query:q [--url-substr /search]
   proofpipe import --har flow.har --chain --extract '#1:token=...' --class idor --point query:id
   proofpipe import --raw request.txt --base-url https://target.test --class xss --point query:q
-  proofpipe verify --input candidates.json [--session session.json] [--scope host] [--out runs/verify]
+  proofpipe verify --input candidates.json [--env environments/demo] [--session session.json]
+  proofpipe env up|down|status <envdir>
   proofpipe metrics --run runs/demo
 
 Commands:
-  demo     start the local vulnerable app, run all 6 web contracts end to end
+  demo     start the local vulnerable app, run all 7 contracts end to end
   import   turn captured HAR traffic or a raw HTTP request into candidates
-  verify   verify candidates from a JSON file against live targets
+  env      manage a reusable per-target environment (lifecycle, session cache, recipes)
+  verify   verify candidates against live targets (optionally via --env)
   metrics  print the funnel for a finished run directory
 `)
 }
@@ -92,28 +96,47 @@ func runDemo(args []string) error {
 	return nil
 }
 
+type verifyOpts struct {
+	input          string
+	out            string
+	recipeDir      string
+	sessionPath    string
+	headers        []string
+	workers        int
+	timeout        time.Duration
+	insecure       bool
+	proxy          string
+	allowed        []string
+	callbackListen string
+	callbackURL    string
+	envPath        string
+}
+
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	input := fs.String("input", "", "candidates JSON file (array or {\"candidates\": [...]})")
-	out := fs.String("out", "runs/verify", "run output directory")
-	workers := fs.Int("workers", 4, "parallel verifier workers")
-	timeout := fs.Duration("timeout", 10*time.Second, "per-request timeout")
-	recipeDir := fs.String("recipes", "", "recipe directory (defaults to the run directory)")
-	sessionPath := fs.String("session", "", "session JSON file: headers, cookies, optional login request")
+	opts := verifyOpts{}
+	fs.StringVar(&opts.input, "input", "", "candidates JSON file (array or {\"candidates\": [...]})")
+	fs.StringVar(&opts.out, "out", "", "run output directory (default runs/verify, or <env>/runs/<run-id> with --env)")
+	fs.IntVar(&opts.workers, "workers", 0, "parallel verifier workers (default 4, or env workers)")
+	fs.DurationVar(&opts.timeout, "timeout", 0, "per-request timeout (default 10s, or env timeout)")
+	fs.StringVar(&opts.recipeDir, "recipes", "", "recipe directory (defaults to the run directory or env dir)")
+	fs.StringVar(&opts.sessionPath, "session", "", "session JSON file: headers, cookies, optional login request")
 	var headerFlags stringList
 	fs.Var(&headerFlags, "header", "extra default header 'Name: value' (repeatable)")
-	insecure := fs.Bool("insecure", false, "skip TLS verification (self-signed targets)")
-	proxy := fs.String("proxy", "", "HTTP proxy URL for replays, e.g. http://127.0.0.1:8080")
+	fs.BoolVar(&opts.insecure, "insecure", false, "skip TLS verification (self-signed targets)")
+	fs.StringVar(&opts.proxy, "proxy", "", "HTTP proxy URL for replays, e.g. http://127.0.0.1:8080")
 	scope := fs.String("scope", "", "comma-separated allowed hosts, e.g. target.test,*.target.test")
-	callbackListen := fs.String("callback-listen", "127.0.0.1:0", "address for the local SSRF callback listener")
-	callbackURL := fs.String("callback-url", "", "public/tunnel URL forwarding to --callback-listen for remote targets")
+	fs.StringVar(&opts.callbackListen, "callback-listen", "", "address for the local SSRF callback listener (default 127.0.0.1:0)")
+	fs.StringVar(&opts.callbackURL, "callback-url", "", "public/tunnel URL forwarding to --callback-listen for remote targets")
+	fs.StringVar(&opts.envPath, "env", "", "per-target environment directory or environment.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *input == "" {
+	opts.headers = headerFlags
+	if opts.input == "" {
 		return fmt.Errorf("--input is required")
 	}
-	data, err := os.ReadFile(*input)
+	data, err := os.ReadFile(opts.input)
 	if err != nil {
 		return err
 	}
@@ -121,35 +144,175 @@ func runVerify(args []string) error {
 	if err != nil {
 		return err
 	}
-	session, err := buildSession(*sessionPath, headerFlags)
-	if err != nil {
-		return err
-	}
-	client, err := pipeline.NewHTTPClient(*insecure, *proxy)
-	if err != nil {
-		return err
-	}
-	var allowed []string
 	for _, h := range strings.Split(*scope, ",") {
 		if h = strings.TrimSpace(h); h != "" {
-			allowed = append(allowed, h)
+			opts.allowed = append(opts.allowed, h)
 		}
 	}
+	if opts.envPath != "" {
+		return verifyWithEnv(context.Background(), candidates, opts)
+	}
+	return verifyStandalone(context.Background(), candidates, opts)
+}
+
+func verifyStandalone(ctx context.Context, candidates []pipeline.Candidate, opts verifyOpts) error {
+	session, err := buildSession(opts.sessionPath, opts.headers)
+	if err != nil {
+		return err
+	}
+	client, err := pipeline.NewHTTPClient(opts.insecure, opts.proxy)
+	if err != nil {
+		return err
+	}
+	workers := opts.workers
+	if workers <= 0 {
+		workers = 4
+	}
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	out := opts.out
+	if out == "" {
+		out = "runs/verify"
+	}
+	callbackListen := opts.callbackListen
+	if callbackListen == "" {
+		callbackListen = "127.0.0.1:0"
+	}
 	res, err := pipeline.New(pipeline.Config{
-		OutDir:          *out,
-		RecipeDir:       *recipeDir,
-		Workers:         *workers,
-		Timeout:         *timeout,
+		OutDir:          out,
+		RecipeDir:       opts.recipeDir,
+		Workers:         workers,
+		Timeout:         timeout,
 		Client:          client,
 		Session:         session,
-		AllowedHosts:    allowed,
-		CallbackListen:  *callbackListen,
-		CallbackBaseURL: *callbackURL,
-	}).Run(context.Background(), candidates)
+		AllowedHosts:    opts.allowed,
+		CallbackListen:  callbackListen,
+		CallbackBaseURL: opts.callbackURL,
+	}).Run(ctx, candidates)
 	if err != nil {
 		return err
 	}
 	printResult(res)
+	return nil
+}
+
+func verifyWithEnv(ctx context.Context, candidates []pipeline.Candidate, opts verifyOpts) error {
+	env, err := pipeline.LoadEnvironment(opts.envPath)
+	if err != nil {
+		return err
+	}
+	up, err := env.Up(ctx)
+	if err != nil {
+		return err
+	}
+	if up.StartedByUs {
+		defer func() {
+			if derr := env.Down(context.Background()); derr != nil {
+				fmt.Fprintln(os.Stderr, "warning: env down:", derr)
+			}
+		}()
+	}
+	session := up.Session
+	cliSession, err := buildSession(opts.sessionPath, opts.headers)
+	if err != nil {
+		return err
+	}
+	if cliSession != nil {
+		session = pipeline.MergeSessions(session, cliSession)
+	}
+	cfg, err := env.ConfigFor(session)
+	if err != nil {
+		return err
+	}
+	if opts.workers > 0 {
+		cfg.Workers = opts.workers
+	}
+	if opts.timeout > 0 {
+		cfg.Timeout = opts.timeout
+	}
+	if opts.recipeDir != "" {
+		cfg.RecipeDir = opts.recipeDir
+	}
+	if opts.insecure || opts.proxy != "" {
+		proxy := opts.proxy
+		if proxy == "" {
+			proxy = env.Proxy
+		}
+		client, err := pipeline.NewHTTPClient(opts.insecure || env.Insecure, proxy)
+		if err != nil {
+			return err
+		}
+		cfg.Client = client
+	}
+	if len(opts.allowed) > 0 {
+		cfg.AllowedHosts = opts.allowed
+	}
+	if opts.callbackListen != "" {
+		cfg.CallbackListen = opts.callbackListen
+	}
+	if opts.callbackURL != "" {
+		cfg.CallbackBaseURL = opts.callbackURL
+	}
+	if opts.out != "" {
+		cfg.OutDir = opts.out
+	} else {
+		runID := "run-" + time.Now().UTC().Format("20060102-150405")
+		cfg.OutDir = filepath.Join(env.Dir, "runs", runID)
+	}
+	res, err := pipeline.New(cfg).Run(ctx, candidates)
+	if err != nil {
+		return err
+	}
+	if session != nil && session.Login != nil && session.UpdatedAt != "" {
+		_ = env.SaveSession(session)
+	}
+	printResult(res)
+	return nil
+}
+
+func runEnv(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: proofpipe env <up|down|status> <envdir>")
+	}
+	action, path := args[0], args[1]
+	env, err := pipeline.LoadEnvironment(path)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	switch action {
+	case "up":
+		if _, err := env.Up(ctx); err != nil {
+			return err
+		}
+	case "down":
+		if err := env.Down(ctx); err != nil {
+			return err
+		}
+	case "status":
+	default:
+		return fmt.Errorf("unknown env action %q (want up, down, status)", action)
+	}
+	st, err := env.Status(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("env: %s\n", st.Name)
+	fmt.Printf("dir: %s\n", st.Dir)
+	fmt.Printf("base_url: %s\n", st.BaseURL)
+	fmt.Printf("status: %s healthy=%t", st.Status, st.Healthy)
+	if st.PID > 0 {
+		fmt.Printf(" pid=%d", st.PID)
+	}
+	fmt.Println()
+	if st.SessionCached {
+		fmt.Printf("session_cache: valid (updated %s)\n", st.SessionUpdatedAt)
+	} else {
+		fmt.Println("session_cache: none/stale")
+	}
+	fmt.Printf("recipes: %d runs: %d\n", st.Recipes, st.Runs)
 	return nil
 }
 

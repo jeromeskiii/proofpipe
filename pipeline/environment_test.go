@@ -1,0 +1,336 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func writeEnvFile(t *testing.T, dir string, doc map[string]any) {
+	t.Helper()
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "environment.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnvironmentLifecycleAndRestore(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	demoScript, err := filepath.Abs(filepath.Join("..", "demo", "vulnapp.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := freeTCPPort(t)
+	envDir := t.TempDir()
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	writeEnvFile(t, envDir, map[string]any{
+		"name":           "demo-env",
+		"base_url":       baseURL,
+		"health_url":     baseURL + "/health",
+		"health_timeout": "10s",
+		"hooks": map[string]any{
+			"setup":    map[string]any{"command": "echo setup >> hooks.log"},
+			"start":    map[string]any{"command": fmt.Sprintf("python3 -u %s --port %d", demoScript, port)},
+			"snapshot": map[string]any{"command": "echo snapshot >> hooks.log"},
+			"restore":  map[string]any{"command": "echo restore >> hooks.log"},
+			"teardown": map[string]any{"command": "echo teardown >> hooks.log"},
+		},
+	})
+
+	env, err := LoadEnvironment(envDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(env.AllowedHosts) != 1 || env.AllowedHosts[0] != "127.0.0.1" {
+		t.Fatalf("default allowed hosts should come from base_url: %v", env.AllowedHosts)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	downed := false
+	defer func() {
+		if !downed {
+			_ = env.Down(context.Background())
+		}
+	}()
+
+	up, err := env.Up(ctx)
+	if err != nil {
+		t.Fatalf("env up: %v", err)
+	}
+	if up.AlreadyUp || !up.StartedByUs || up.PID <= 0 {
+		t.Fatalf("expected cold start, got %+v", up)
+	}
+	if up.Session == nil {
+		t.Fatal("expected session from Up")
+	}
+
+	// Target is reachable while up.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(baseURL + "/health")
+	if err != nil {
+		t.Fatalf("health check: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("health status %d", resp.StatusCode)
+	}
+
+	// Setup and snapshot hooks ran, in order.
+	logData, err := os.ReadFile(filepath.Join(envDir, "hooks.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooksLog := string(logData)
+	if !strings.Contains(hooksLog, "setup") || !strings.Contains(hooksLog, "snapshot") {
+		t.Fatalf("expected setup + snapshot hooks, got %q", hooksLog)
+	}
+	if strings.Index(hooksLog, "setup") > strings.Index(hooksLog, "snapshot") {
+		t.Fatalf("setup should run before snapshot: %q", hooksLog)
+	}
+
+	// Relative candidate URL resolves through the environment base URL, and
+	// the restore hook runs before each of the 3 chain attempts.
+	cands := []Candidate{{
+		ID: "env-sqli", Class: "sqli", Title: "env sqli", Stack: "python-sqlite",
+		Point:   "query:q",
+		Request: Request{Method: "GET", URL: "/search?q=widget"},
+		Hint:    map[string]string{"payload": "'"},
+	}}
+	cfg, err := env.ConfigFor(up.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.OutDir = filepath.Join(envDir, "runs", "test-run")
+	res, err := New(cfg).Run(ctx, cands)
+	if err != nil {
+		t.Fatalf("pipeline run: %v", err)
+	}
+	if res.Findings[0].Tier != TierVerified {
+		t.Fatalf("expected verified, got %s (%s)", res.Findings[0].Tier, res.Findings[0].Reason)
+	}
+	for _, ev := range res.Findings[0].Evidence {
+		if !strings.HasPrefix(ev.Request.URL, baseURL+"/search") {
+			t.Errorf("relative URL not resolved via base_url: %s", ev.Request.URL)
+		}
+	}
+	logData, _ = os.ReadFile(filepath.Join(envDir, "hooks.log"))
+	if got := strings.Count(string(logData), "restore"); got != 3 {
+		t.Fatalf("want restore hook called 3 times (2 positive + 1 control), got %d: %q", got, string(logData))
+	}
+
+	// Recipes are stored in the env dir, not the run dir.
+	recipeData, err := os.ReadFile(filepath.Join(envDir, "recipes.json"))
+	if err != nil {
+		t.Fatalf("env recipes.json missing: %v", err)
+	}
+	var recipes []Recipe
+	if err := json.Unmarshal(recipeData, &recipes); err != nil || len(recipes) != 1 {
+		t.Fatalf("want 1 recipe in env dir, got %v (err %v)", recipes, err)
+	}
+
+	st, err := env.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.Status != "up" || st.Recipes != 1 || st.Runs != 1 {
+		t.Fatalf("unexpected env status while up: %+v", st)
+	}
+
+	// Down stops the started target, runs teardown, and kills health.
+	if err := env.Down(ctx); err != nil {
+		t.Fatalf("env down: %v", err)
+	}
+	downed = true
+	st, err = env.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || st.Status != "down" || st.PID != 0 {
+		t.Fatalf("expected down + unhealthy, got %+v", st)
+	}
+	resp, err = client.Get(baseURL + "/health")
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("target still responding after env down")
+	}
+	logData, _ = os.ReadFile(filepath.Join(envDir, "hooks.log"))
+	if got := strings.Count(string(logData), "teardown"); got != 1 {
+		t.Fatalf("want 1 teardown hook, got %d", got)
+	}
+}
+
+func TestEnvironmentSessionCache(t *testing.T) {
+	var loginCalls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		loginCalls.Add(1)
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "ok", Path: "/"})
+		_, _ = w.Write([]byte("welcome"))
+	})
+	mux.HandleFunc("/protected", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("sid")
+		if err != nil || ck.Value != "ok" || r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte("Forbidden"))
+			return
+		}
+		_, _ = w.Write([]byte("<html><body>" + r.URL.Query().Get("q") + "</body></html>"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	envDir := t.TempDir()
+	writeEnvFile(t, envDir, map[string]any{
+		"name":     "cached-env",
+		"base_url": srv.URL,
+		"headers":  map[string]string{"Authorization": "Bearer tok"},
+		"login": map[string]any{
+			"method":  "POST",
+			"url":     "/login",
+			"headers": map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"body":    "user=alice&pass=secret",
+		},
+		"session_ttl": "1h",
+	})
+	env, err := LoadEnvironment(envDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Login == nil || env.Login.URL != srv.URL+"/login" {
+		t.Fatalf("relative login URL not resolved: %+v", env.Login)
+	}
+	ctx := context.Background()
+
+	up, err := env.Up(ctx)
+	if err != nil {
+		t.Fatalf("up: %v", err)
+	}
+	if loginCalls.Load() != 1 {
+		t.Fatalf("want 1 login on first up, got %d", loginCalls.Load())
+	}
+	if up.Session == nil || up.Session.Cookies["sid"] != "ok" || up.Session.Login != nil {
+		t.Fatalf("unexpected prepared session: %+v", up.Session)
+	}
+	st, err := env.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.SessionCached || st.SessionUpdatedAt == "" {
+		t.Fatalf("expected cached session: %+v", st)
+	}
+
+	// Session cache proves the request works without logging in again.
+	cands := []Candidate{{
+		ID: "cached-xss", Class: "xss", Title: "cached xss", Point: "query:q",
+		Request: Request{Method: "GET", URL: "/protected?q=hello"},
+		Hint:    map[string]string{"payload": "<svg/onload=alert(1)>"},
+	}}
+	cfg, err := env.ConfigFor(up.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.OutDir = filepath.Join(envDir, "runs", "cached")
+	res, err := New(cfg).Run(ctx, cands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Findings[0].Tier != TierVerified {
+		t.Fatalf("expected verified with cached session, got %s (%s)", res.Findings[0].Tier, res.Findings[0].Reason)
+	}
+	if loginCalls.Load() != 1 {
+		t.Fatalf("pipeline should reuse prepared session, login calls=%d", loginCalls.Load())
+	}
+
+	// Second Up reuses the cache.
+	up2, err := env.Up(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loginCalls.Load() != 1 {
+		t.Fatalf("want cached session reuse on second up, login calls=%d", loginCalls.Load())
+	}
+	if up2.Session == nil || up2.Session.Cookies["sid"] != "ok" {
+		t.Fatalf("second up missing cached cookie: %+v", up2.Session)
+	}
+
+	// Expire the cache: Up should log in again and refresh it.
+	var cached Session
+	data, err := os.ReadFile(filepath.Join(envDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cached); err != nil {
+		t.Fatal(err)
+	}
+	cached.UpdatedAt = time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	data, _ = json.MarshalIndent(cached, "", "  ")
+	if err := os.WriteFile(filepath.Join(envDir, "session.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	up3, err := env.Up(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loginCalls.Load() != 2 {
+		t.Fatalf("want re-login after cache expiry, login calls=%d", loginCalls.Load())
+	}
+	if up3.Session == nil || up3.Session.Cookies["sid"] != "ok" || up3.Session.Login != nil {
+		t.Fatalf("re-login session invalid: %+v", up3.Session)
+	}
+}
+
+func TestEnvironmentStartFailureIncludesLogTail(t *testing.T) {
+	port := freeTCPPort(t)
+	envDir := t.TempDir()
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	writeEnvFile(t, envDir, map[string]any{
+		"name":           "broken-env",
+		"base_url":       baseURL,
+		"health_url":     baseURL + "/health",
+		"health_timeout": "300ms",
+		"hooks": map[string]any{
+			"start": map[string]any{"command": "echo boom >&2; exit 1"},
+		},
+	})
+	env, err := LoadEnvironment(envDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.Up(context.Background())
+	if err == nil {
+		t.Fatal("expected start failure")
+	}
+	if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include target.log tail: %v", err)
+	}
+	st := env.readState()
+	if st.Status == "up" {
+		t.Fatalf("failed start should not leave state up: %+v", st)
+	}
+}

@@ -2,3 +2,7 @@ runs/
 __pycache__/
 *.pyc
 /proofpipe
+environments/*/state.json
+environments/*/session.json
+environments/*/recipes.json
+environments/*/target.log

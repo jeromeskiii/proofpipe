@@ -77,6 +77,9 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 			if req.Method == "" {
 				req.Method = http.MethodGet
 			}
+			if p.cfg.BaseURL != "" && strings.HasPrefix(req.URL, "/") {
+				req.URL = strings.TrimRight(p.cfg.BaseURL, "/") + req.URL
+			}
 			if p.cfg.Session != nil {
 				req = p.cfg.Session.Apply(req)
 			}
@@ -326,6 +329,12 @@ func (p *Pipeline) executeChain(ctx context.Context, chain Chain, seq string) ch
 }
 
 func (p *Pipeline) runChainAndCheck(ctx context.Context, chain Chain, seq string, checks []Check, cb *CallbackServer) (chainExecution, bool, string) {
+	if p.cfg.BeforeChain != nil {
+		if err := p.cfg.BeforeChain(ctx); err != nil {
+			exec := chainExecution{Err: fmt.Errorf("before chain: %w", err)}
+			return exec, false, exec.Err.Error()
+		}
+	}
 	cbMark := cb.Mark()
 	exec := p.executeChain(ctx, chain, seq)
 	if exec.Err != nil {

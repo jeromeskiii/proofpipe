@@ -1,0 +1,34 @@
+{
+  "candidates": [
+    {
+      "id": "env-demo-sqli",
+      "class": "sqli",
+      "title": "SQL injection via environment base URL",
+      "severity": "high",
+      "stack": "python-sqlite",
+      "point": "query:q",
+      "request": {
+        "method": "GET",
+        "url": "/search?q=widget"
+      },
+      "hint": {
+        "payload": "'"
+      }
+    },
+    {
+      "id": "env-demo-xss",
+      "class": "xss",
+      "title": "Reflected XSS via environment base URL",
+      "severity": "medium",
+      "stack": "python-http",
+      "point": "query:name",
+      "request": {
+        "method": "GET",
+        "url": "/greet?name=alice"
+      },
+      "hint": {
+        "payload": "<svg/onload=alert(1)>"
+      }
+    }
+  ]
+}

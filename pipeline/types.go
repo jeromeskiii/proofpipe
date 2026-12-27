@@ -4,6 +4,7 @@
 package pipeline
 
 import (
+	"context"
 	"net/http"
 	"time"
 )
@@ -189,7 +190,11 @@ type Config struct {
 	Timeout         time.Duration
 	Client          *http.Client
 	Session         *Session
+	BaseURL         string   // resolves relative candidate URLs (/path)
 	AllowedHosts    []string // optional scope guard; empty allows any host
 	CallbackListen  string   // e.g. 127.0.0.1:0 or 0.0.0.0:8888
 	CallbackBaseURL string   // public/tunnel URL that forwards to CallbackListen
+	// BeforeChain runs before every chain attempt (each positive run and the
+	// negative control). Per-target environments use it to restore snapshots.
+	BeforeChain func(ctx context.Context) error
 }
