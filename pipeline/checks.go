@@ -19,12 +19,23 @@ const (
 	CheckCallbackNotHit  = "callback_not_hit"
 )
 
-// EvalChecks returns true only if every check passes. cbMark is the callback
-// log position captured before the replay started; callback checks only count
-// hits that arrived after it.
-func EvalChecks(checks []Check, resp Response, cb *CallbackServer, cbMark int) (bool, string) {
+// EvalChecks returns true only if every check passes. Checks evaluate against
+// the final step response unless Check.Step selects a specific step. cbMark is
+// the callback log position captured before the chain started; callback checks
+// only count hits that arrived after it.
+func EvalChecks(checks []Check, exec *chainExecution, cb *CallbackServer, cbMark int) (bool, string) {
 	for _, ch := range checks {
+		resp, ok := exec.responseFor(ch.Step)
+		if !ok {
+			if ch.Step == "" {
+				return false, "no response recorded"
+			}
+			return false, fmt.Sprintf("step %q has no response", ch.Step)
+		}
 		if ok, detail := ch.Eval(resp, cb, cbMark); !ok {
+			if ch.Step != "" {
+				detail = fmt.Sprintf("step %q: %s", ch.Step, detail)
+			}
 			return false, detail
 		}
 	}

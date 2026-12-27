@@ -26,9 +26,33 @@ type Response struct {
 
 // Evidence anchors one replay to the request that produced it.
 type Evidence struct {
-	Sequence string   `json:"sequence"` // pos_1, pos_2, neg_1
+	Sequence string   `json:"sequence"`       // pos_1, pos_2, neg_1
+	Step     string   `json:"step,omitempty"` // step name in a chain
 	Request  Request  `json:"request"`
 	Response Response `json:"response"`
+}
+
+// Step is one request in a proof chain.
+type Step struct {
+	Name    string    `json:"name,omitempty"`
+	Request Request   `json:"request"`
+	Extract []Extract `json:"extract,omitempty"`
+}
+
+// Extract captures a value from a step's response for later steps.
+// Placeholders of the form {{name}} (or {{urlquery:name}}) in a later step's
+// URL, headers, or body are replaced with the extracted value.
+type Extract struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind,omitempty"`    // regex (default), json, header, cookie
+	Pattern  string `json:"pattern,omitempty"` // regex, JSON dot path, header name, or cookie name
+	Group    int    `json:"group,omitempty"`   // regex group; 0 = first group if present, else whole match
+	Optional bool   `json:"optional,omitempty"`
+}
+
+// Chain is an ordered sequence of HTTP requests replayed as one proof.
+type Chain struct {
+	Steps []Step `json:"steps"`
 }
 
 // Candidate is an unverified finding handed to the pipeline.
@@ -41,6 +65,12 @@ type Candidate struct {
 	Point    string            `json:"point"` // query:<name>, header:<name>, body:<field>, path
 	Request  Request           `json:"request"`
 	Hint     map[string]string `json:"hint,omitempty"`
+	// Chain enables multi-request proofs. When empty, Request is used as a
+	// single-step chain.
+	Chain []Step `json:"chain,omitempty"`
+	// TargetStep selects the step Point mutates: a step name, "#N" (1-based),
+	// or "" / "last" for the final step.
+	TargetStep string `json:"target_step,omitempty"`
 }
 
 // Tier is the trust level of a finding.
@@ -57,12 +87,15 @@ const (
 type Check struct {
 	Kind  string `json:"kind"`
 	Value string `json:"value,omitempty"`
+	// Step optionally selects a step response by name or "#N"; empty means the
+	// final response of the chain.
+	Step string `json:"step,omitempty"`
 }
 
 // ProofPlan is a contract's concrete positive PoC and negative control.
 type ProofPlan struct {
-	Positive       Request `json:"positive"`
-	Negative       Request `json:"negative"`
+	Positive       Chain   `json:"positive"`
+	Negative       Chain   `json:"negative"`
 	PositiveChecks []Check `json:"positive_checks"`
 	NegativeChecks []Check `json:"negative_checks"`
 	Payload        string  `json:"payload,omitempty"`
@@ -93,6 +126,7 @@ type Finding struct {
 	Tier           Tier       `json:"tier"`
 	Reason         string     `json:"reason"`
 	Payload        string     `json:"payload,omitempty"`
+	Steps          int        `json:"steps,omitempty"`
 	PositiveChecks []Check    `json:"positive_checks,omitempty"`
 	NegativeChecks []Check    `json:"negative_checks,omitempty"`
 	Evidence       []Evidence `json:"evidence,omitempty"`
@@ -133,6 +167,7 @@ type Recipe struct {
 	Stack          string `json:"stack"`
 	Point          string `json:"point"`
 	Payload        string `json:"payload"`
+	Steps          int    `json:"steps,omitempty"`
 	VerifiedCount  int    `json:"verified_count"`
 	LastVerifiedAt string `json:"last_verified_at"`
 }

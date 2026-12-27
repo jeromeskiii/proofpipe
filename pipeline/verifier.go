@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,15 +72,30 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 	deduped := 0
 	for i, c := range candidates {
 		c.Class = strings.ToLower(strings.TrimSpace(c.Class))
-		c.Request.Method = strings.ToUpper(strings.TrimSpace(c.Request.Method))
-		if c.Request.Method == "" {
-			c.Request.Method = http.MethodGet
+		normalizeRequest := func(req Request) Request {
+			req.Method = strings.ToUpper(strings.TrimSpace(req.Method))
+			if req.Method == "" {
+				req.Method = http.MethodGet
+			}
+			if p.cfg.Session != nil {
+				req = p.cfg.Session.Apply(req)
+			}
+			return req
+		}
+		if len(c.Chain) == 0 && strings.TrimSpace(c.Request.URL) != "" {
+			c.Chain = []Step{{Name: "request", Request: c.Request}}
+		}
+		if len(c.Chain) == 0 {
+			// Leave it empty; the contract will report the missing request.
+		}
+		for j := range c.Chain {
+			c.Chain[j].Request = normalizeRequest(c.Chain[j].Request)
+		}
+		if c.Request.URL != "" {
+			c.Request = normalizeRequest(c.Request)
 		}
 		if c.ID == "" {
 			c.ID = fmt.Sprintf("cand-%03d", i+1)
-		}
-		if p.cfg.Session != nil {
-			c.Request = p.cfg.Session.Apply(c.Request)
 		}
 		key := dedupeKey(c)
 		if seen[key] {
@@ -149,12 +166,18 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 }
 
 func dedupeKey(c Candidate) string {
-	u, err := url.Parse(c.Request.URL)
+	steps := effectiveSteps(c)
+	idx, err := targetStepIndex(c, steps)
+	if err != nil || idx < 0 || idx >= len(steps) {
+		idx = len(steps) - 1
+	}
+	req := steps[idx].Request
+	u, err := url.Parse(req.URL)
 	if err != nil {
-		return c.Class + "|" + c.Request.Method + "|" + c.Request.URL + "|" + c.Point
+		return c.Class + "|" + req.Method + "|" + req.URL + "|" + c.Point
 	}
 	// Ignore query string: the injection point already identifies the parameter.
-	return strings.ToLower(c.Class + "|" + c.Request.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
+	return strings.ToLower(c.Class + "|" + req.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
 }
 
 func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token string, cb *CallbackServer, callbackBase string) Finding {
@@ -183,19 +206,21 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token strin
 		return f
 	}
 	f.Payload = plan.Payload
+	f.Steps = len(plan.Positive.Steps)
 	f.PositiveChecks = plan.PositiveChecks
 	f.NegativeChecks = plan.NegativeChecks
 
-	// Run the positive PoC twice to catch flake.
-	pos1, ok1, detail1 := p.runAndCheck(ctx, plan.Positive, "pos_1", plan.PositiveChecks, cb)
-	pos2, ok2, detail2 := p.runAndCheck(ctx, plan.Positive, "pos_2", plan.PositiveChecks, cb)
-	f.Evidence = append(f.Evidence, pos1, pos2)
+	// Run the positive proof chain twice to catch flake.
+	pos1, ok1, detail1 := p.runChainAndCheck(ctx, plan.Positive, "pos_1", plan.PositiveChecks, cb)
+	pos2, ok2, detail2 := p.runChainAndCheck(ctx, plan.Positive, "pos_2", plan.PositiveChecks, cb)
+	f.Evidence = append(f.Evidence, pos1.Evidence...)
+	f.Evidence = append(f.Evidence, pos2.Evidence...)
 
 	switch {
 	case ok1 && ok2:
 		// Only pay for the negative control once the positive proof repeats.
-		neg, clean, negDetail := p.runAndCheck(ctx, plan.Negative, "neg_1", plan.NegativeChecks, cb)
-		f.Evidence = append(f.Evidence, neg)
+		neg, clean, negDetail := p.runChainAndCheck(ctx, plan.Negative, "neg_1", plan.NegativeChecks, cb)
+		f.Evidence = append(f.Evidence, neg.Evidence...)
 		if clean {
 			f.Tier = TierVerified
 			f.Reason = "positive proven 2/2; negative control clean"
@@ -218,16 +243,96 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, token strin
 	return f
 }
 
-func (p *Pipeline) runAndCheck(ctx context.Context, req Request, seq string, checks []Check, cb *CallbackServer) (Evidence, bool, string) {
-	ev := Evidence{Sequence: seq, Request: req}
-	cbMark := cb.Mark()
-	resp, err := p.replay(ctx, req)
-	ev.Response = resp
-	if err != nil {
-		return ev, false, "request error: " + err.Error()
+// chainExecution is the outcome of replaying one proof chain.
+type chainExecution struct {
+	Evidence   []Evidence
+	Final      Response
+	FailedStep string
+	Err        error
+}
+
+func (e *chainExecution) responseFor(step string) (Response, bool) {
+	sel := strings.TrimSpace(step)
+	if sel == "" || strings.EqualFold(sel, "final") {
+		if len(e.Evidence) == 0 {
+			return Response{}, false
+		}
+		return e.Final, true
 	}
-	ok, detail := EvalChecks(checks, resp, cb, cbMark)
-	return ev, ok, detail
+	for i := len(e.Evidence) - 1; i >= 0; i-- {
+		if e.Evidence[i].Step == sel {
+			return e.Evidence[i].Response, true
+		}
+	}
+	if strings.HasPrefix(sel, "#") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(sel, "#")); err == nil && n >= 1 && n <= len(e.Evidence) {
+			return e.Evidence[n-1].Response, true
+		}
+	}
+	if strings.HasPrefix(sel, "step-") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(sel, "step-")); err == nil && n >= 1 && n <= len(e.Evidence) {
+			return e.Evidence[n-1].Response, true
+		}
+	}
+	return Response{}, false
+}
+
+func (p *Pipeline) executeChain(ctx context.Context, chain Chain, seq string) chainExecution {
+	var exec chainExecution
+	if len(chain.Steps) == 0 {
+		exec.Err = fmt.Errorf("empty proof chain")
+		return exec
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		exec.Err = err
+		return exec
+	}
+	client := *p.client()
+	client.Jar = jar
+	vars := map[string]string{}
+	for i, step := range chain.Steps {
+		name := stepName(step, i)
+		req, err := substituteRequest(step.Request, vars)
+		if err != nil {
+			exec.FailedStep = name
+			exec.Err = fmt.Errorf("step %d (%s): %v", i+1, name, err)
+			return exec
+		}
+		ev := Evidence{Sequence: seq, Step: name, Request: req}
+		resp, rerr := p.replayWithClient(ctx, &client, req)
+		ev.Response = resp
+		exec.Evidence = append(exec.Evidence, ev)
+		exec.Final = resp
+		if rerr != nil {
+			exec.FailedStep = name
+			exec.Err = fmt.Errorf("step %d (%s): request error: %v", i+1, name, rerr)
+			return exec
+		}
+		for _, ex := range step.Extract {
+			val, xerr := extractValue(ex, resp, jar, req.URL)
+			if xerr != nil {
+				if ex.Optional {
+					continue
+				}
+				exec.FailedStep = name
+				exec.Err = fmt.Errorf("step %d (%s): extract %q: %v", i+1, name, ex.Name, xerr)
+				return exec
+			}
+			vars[ex.Name] = val
+		}
+	}
+	return exec
+}
+
+func (p *Pipeline) runChainAndCheck(ctx context.Context, chain Chain, seq string, checks []Check, cb *CallbackServer) (chainExecution, bool, string) {
+	cbMark := cb.Mark()
+	exec := p.executeChain(ctx, chain, seq)
+	if exec.Err != nil {
+		return exec, false, exec.Err.Error()
+	}
+	ok, detail := EvalChecks(checks, &exec, cb, cbMark)
+	return exec, ok, detail
 }
 
 func (p *Pipeline) client() *http.Client {
@@ -238,6 +343,10 @@ func (p *Pipeline) client() *http.Client {
 }
 
 func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
+	return p.replayWithClient(ctx, p.client(), req)
+}
+
+func (p *Pipeline) replayWithClient(ctx context.Context, client *http.Client, req Request) (Response, error) {
 	if len(p.cfg.AllowedHosts) > 0 {
 		u, err := url.Parse(req.URL)
 		if err != nil || !hostAllowed(u.Host, u.Hostname(), p.cfg.AllowedHosts) {
@@ -268,7 +377,7 @@ func (p *Pipeline) replay(ctx context.Context, req Request) (Response, error) {
 	}
 
 	start := time.Now()
-	resp, err := p.client().Do(hreq)
+	resp, err := client.Do(hreq)
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
 		return Response{Status: 0, Body: "request error: " + err.Error(), DurationMS: dur}, err
@@ -375,7 +484,7 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 	}
 	idx := make(map[string]int, len(recipes))
 	for i, r := range recipes {
-		idx[recipeKey(r.Class, r.Stack, r.Point, r.Payload)] = i
+		idx[recipeKey(r.Class, r.Stack, r.Point, r.Payload, r.Steps)] = i
 	}
 	for _, f := range findings {
 		if f.Tier != TierVerified {
@@ -386,9 +495,10 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 			Stack:          f.Stack,
 			Point:          f.Point,
 			Payload:        f.Payload,
+			Steps:          f.Steps,
 			LastVerifiedAt: at.Format(time.RFC3339),
 		}
-		k := recipeKey(r.Class, r.Stack, r.Point, r.Payload)
+		k := recipeKey(r.Class, r.Stack, r.Point, r.Payload, r.Steps)
 		if i, ok := idx[k]; ok {
 			recipes[i].VerifiedCount++
 			recipes[i].LastVerifiedAt = r.LastVerifiedAt
@@ -399,8 +509,8 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 		}
 	}
 	sort.Slice(recipes, func(i, j int) bool {
-		ki := recipeKey(recipes[i].Class, recipes[i].Stack, recipes[i].Point, recipes[i].Payload)
-		kj := recipeKey(recipes[j].Class, recipes[j].Stack, recipes[j].Point, recipes[j].Payload)
+		ki := recipeKey(recipes[i].Class, recipes[i].Stack, recipes[i].Point, recipes[i].Payload, recipes[i].Steps)
+		kj := recipeKey(recipes[j].Class, recipes[j].Stack, recipes[j].Point, recipes[j].Payload, recipes[j].Steps)
 		return ki < kj
 	})
 	if err := (&Store{Dir: dir}).WriteJSON("recipes.json", recipes); err != nil {
@@ -409,8 +519,8 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 	return recipes, nil
 }
 
-func recipeKey(class, stack, point, payload string) string {
-	return class + "|" + stack + "|" + point + "|" + payload
+func recipeKey(class, stack, point, payload string, steps int) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d", class, stack, point, payload, steps)
 }
 
 // Store writes JSON artifacts into a run directory.

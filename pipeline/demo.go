@@ -185,6 +185,34 @@ func DemoCandidates(base string) []Candidate {
 			Hint: map[string]string{"other_id": "2", "marker": "bob-private"},
 		},
 		{
+			ID:       "demo-chain-idor",
+			Class:    "idor",
+			Title:    "Multi-step CSRF-gated IDOR on ticket API",
+			Severity: "high",
+			Stack:    "python-sqlite",
+			Point:    "query:id",
+			Chain: []Step{
+				{
+					Name: "fetch-token",
+					Request: Request{
+						Method: "GET",
+						URL:    demoURL(base, "/ticket/form", nil),
+					},
+					Extract: []Extract{
+						{Name: "token", Kind: "regex", Pattern: `name="csrf" value="([^"]+)"`},
+					},
+				},
+				{
+					Name: "fetch-ticket",
+					Request: Request{
+						Method: "GET",
+						URL:    demoURL(base, "/ticket", map[string]string{"id": "1", "csrf": "{{token}}"}),
+					},
+				},
+			},
+			Hint: map[string]string{"other_id": "2", "marker": "bob-private"},
+		},
+		{
 			ID:       "demo-auth-bypass",
 			Class:    "auth_bypass",
 			Title:    "Admin IP allowlist trusts X-Forwarded-For",

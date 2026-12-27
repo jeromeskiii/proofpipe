@@ -43,11 +43,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep stdout clean for the harness
         pass
 
-    def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", extra=None):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if extra:
+            for key, value in extra.items():
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -99,6 +102,41 @@ class Handler(BaseHTTPRequestHandler):
                     row = CONN.execute(
                         "SELECT id, owner, item, amount, note FROM invoices WHERE id = ?",
                         (inv_id,),
+                    ).fetchone()
+                if not row:
+                    return self._send(404, "not found")
+                payload = {
+                    "id": row[0],
+                    "owner": row[1],
+                    "item": row[2],
+                    "amount": row[3],
+                    "note": row[4],
+                }
+                return self._send(200, json.dumps(payload), "application/json")
+
+            if path == "/ticket/form":
+                html = '<form method="GET" action="/ticket"><input name="csrf" value="csrf-demo-123"></form>'
+                return self._send(
+                    200,
+                    html,
+                    "text/html; charset=utf-8",
+                    {"Set-Cookie": "ticket_session=ok; Path=/"},
+                )
+
+            if path == "/ticket":
+                cookie = self.headers.get("Cookie", "")
+                if "ticket_session=ok" not in cookie:
+                    return self._send(403, "missing ticket session")
+                if one("csrf") != "csrf-demo-123":
+                    return self._send(403, "bad csrf")
+                try:
+                    ticket_id = int(one("id"))
+                except ValueError:
+                    return self._send(400, "bad id")
+                with DB_LOCK:
+                    row = CONN.execute(
+                        "SELECT id, owner, item, amount, note FROM invoices WHERE id = ?",
+                        (ticket_id,),
                     ).fetchone()
                 if not row:
                     return self._send(404, "not found")

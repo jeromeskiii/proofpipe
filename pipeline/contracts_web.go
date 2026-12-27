@@ -31,16 +31,18 @@ func hintOr(c Candidate, key, def string) string {
 	return def
 }
 
-// Plan turns a candidate into a concrete positive PoC and negative control.
+// Plan turns a candidate into a concrete positive PoC chain and negative
+// control chain. For single-request candidates both chains have one step; for
+// multi-request candidates the trigger is applied to the target step only.
 func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	switch w.class {
 	case "sqli":
 		payload := hintOr(c, "payload", "'")
-		pos, err := SetPoint(c.Request, c.Point, payload, false)
+		pos, err := positiveChain(c, payload)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}
@@ -59,11 +61,11 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 
 	case "xss":
 		payload := hintOr(c, "payload", `<svg/onload=alert(1)>`)
-		pos, err := SetPoint(c.Request, c.Point, payload, false)
+		pos, err := positiveChain(c, payload)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}
@@ -84,11 +86,11 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	case "ssrf":
 		cbPath := "/cb/" + ctx.Token
 		payload := strings.TrimRight(ctx.CallbackBase, "/") + cbPath
-		pos, err := SetPoint(c.Request, c.Point, payload, false)
+		pos, err := positiveChain(c, payload)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}
@@ -117,11 +119,11 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 		if marker == "" {
 			return ProofPlan{}, fmt.Errorf("idor contract needs hint.marker (content unique to the other object)")
 		}
-		pos, err := SetPoint(c.Request, c.Point, other, false)
+		pos, err := positiveChain(c, other)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}
@@ -141,11 +143,11 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	case "auth_bypass":
 		payload := hintOr(c, "payload", "127.0.0.1")
 		marker := c.Hint["marker"]
-		pos, err := SetPoint(c.Request, c.Point, payload, false)
+		pos, err := positiveChain(c, payload)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}
@@ -171,11 +173,11 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	case "rce":
 		payload := hintOr(c, "payload", "127.0.0.1;id")
 		marker := hintOr(c, "marker", "uid=")
-		pos, err := SetPoint(c.Request, c.Point, payload, false)
+		pos, err := positiveChain(c, payload)
 		if err != nil {
 			return ProofPlan{}, err
 		}
-		neg, err := baselineControlRequest(c)
+		neg, err := negativeChain(c)
 		if err != nil {
 			return ProofPlan{}, err
 		}

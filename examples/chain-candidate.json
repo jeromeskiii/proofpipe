@@ -1,0 +1,40 @@
+{
+  "candidates": [
+    {
+      "id": "ticket-chain-idor",
+      "class": "idor",
+      "title": "CSRF-gated ticket IDOR via two-step chain",
+      "severity": "high",
+      "stack": "python-sqlite",
+      "point": "query:id",
+      "target_step": "fetch-ticket",
+      "chain": [
+        {
+          "name": "fetch-token",
+          "request": {
+            "method": "GET",
+            "url": "https://target.test/ticket/form"
+          },
+          "extract": [
+            {
+              "name": "token",
+              "kind": "regex",
+              "pattern": "name=\"csrf\" value=\"([^\"]+)\""
+            }
+          ]
+        },
+        {
+          "name": "fetch-ticket",
+          "request": {
+            "method": "GET",
+            "url": "https://target.test/ticket?id=1&csrf={{token}}"
+          }
+        }
+      ],
+      "hint": {
+        "other_id": "2",
+        "marker": "bob-private"
+      }
+    }
+  ]
+}

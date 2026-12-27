@@ -13,19 +13,19 @@ go run ./cmd/proofpipe demo --out runs/demo
 
 `demo` starts `demo/vulnapp.py` (stdlib Python + sqlite), runs all six web contracts against it, and writes `findings.json`, `metrics.json`, and `recipes.json`.
 
-Expected demo funnel: `candidates=6 verified=6 reproduced=0 flaky=0 unverified=0`.
+Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0` (six single-request proofs plus one two-step CSRF-token chain).
 
 ## The pipeline
 
 1. **Contract plans the proof.** For the candidate's class, a template mutates the captured request at the injection point to build the positive PoC, derives the negative control from the original request (trigger removed), and attaches declarative checks.
-2. **Positive PoC runs twice.** Both runs must pass the positive checks.
+2. **Positive PoC chain runs twice.** Both runs must execute every step and pass the positive checks. Steps run in order with a per-chain cookie jar (Set-Cookie from one step is sent on the next); `extract` rules capture values from a step response and substitute `{{name}}` placeholders in later steps' URL, headers, and body.
    - 0/2 pass -> `candidate` (not proven)
    - 1/2 pass -> `flaky`
-3. **Negative control runs only after the positive repeats.** The same request without the exploit trigger must not exhibit the effect.
+3. **Negative control runs only after the positive repeats.** The same chain with the exploit trigger removed from the target step must not exhibit the effect. Every other step (token fetch, setup, auth) still runs identically.
    - control clean -> `verified`
    - control also shows the effect -> `reproduced` (demoted, counted as a control failure)
 4. **Dedupe before proving.** Same class + scheme/host/path + injection point collapses to one proof.
-5. **Outputs.** Every replay's request/response is stored as evidence in `findings.json`; funnel stats go to `metrics.json`; verified proofs are remembered in `recipes.json` keyed by class/stack/point/payload.
+5. **Outputs.** Every replay's request/response is stored as evidence in `findings.json` (tagged with `sequence` and chain `step`); funnel stats go to `metrics.json`; verified proofs are remembered in `recipes.json` keyed by class/stack/point/payload/step-count.
 
 ## Web contracts (v1)
 
@@ -41,6 +41,39 @@ Expected demo funnel: `candidates=6 verified=6 reproduced=0 flaky=0 unverified=0
 Injection points: `query:<name>`, `header:<name>`, `body:<field>` (form-encoded), `path`.
 
 SSRF callback checks are scoped per replay using a callback log mark, so a positive hit never contaminates the negative control.
+
+## Multi-request proof chains
+
+A candidate can carry `chain` instead of `request`. Steps run in order; `point` mutates only the target step (`target_step`: step name, `#N`, or empty for the last step).
+
+```json
+{
+  "id": "ticket-chain-idor",
+  "class": "idor",
+  "point": "query:id",
+  "target_step": "fetch-ticket",
+  "chain": [
+    {
+      "name": "fetch-token",
+      "request": { "method": "GET", "url": "https://target.test/ticket/form" },
+      "extract": [
+        { "name": "token", "kind": "regex", "pattern": "name=\"csrf\" value=\"([^\"]+)\"" }
+      ]
+    },
+    {
+      "name": "fetch-ticket",
+      "request": { "method": "GET", "url": "https://target.test/ticket?id=1&csrf={{token}}" }
+    }
+  ],
+  "hint": { "other_id": "2", "marker": "bob-private" }
+}
+```
+
+- Placeholders: `{{name}}`, and `{{urlquery:name}}` when the substituted value needs URL escaping. Placeholders already URL-encoded by query mutation (`%7B%7Bname%7D%7D`) are also substituted with query-escaped values.
+- Extract kinds: `regex` (default; pattern capture group 1 unless `group` is set), `json` (dot path like `data[0].csrf`), `header` (header name), `cookie` (cookie name from the chain cookie jar). Missing extraction fails the step unless `optional: true`.
+- Cookies set by an earlier step are sent automatically on later steps within the same chain run.
+- Checks evaluate the final step response by default. Set `step` on a check to assert against an earlier named step (`"step": "fetch-token"` or `"#1"`).
+- Evidence records every step for both positive runs and the negative control.
 
 ## Real targets
 
@@ -59,6 +92,17 @@ proofpipe import --raw request.txt --base-url https://target.test \
 ```
 
 Import flags map to contract hints: `--payload`, `--marker`, `--other-id`, `--negative`, plus `--id`, `--title`, `--severity`, `--stack`. Captured headers, cookies, and bodies are preserved; `Host`, `Content-Length`, `Connection`, and HTTP/2 pseudo-headers are dropped so replay is faithful.
+
+For multi-request flows, combine matching HAR entries or raw request blocks (separated by `###` lines) into one chain and add extraction rules:
+
+```bash
+proofpipe import --har flow.har --chain --url-substr /ticket \
+  --extract '#1:token=name="csrf" value="([^"]+)"' \
+  --class idor --point query:id --other-id 2 --marker bob-private \
+  --out chain-candidates.json
+```
+
+`--extract STEP:NAME=REGEX` supports step selectors like `#1` or a step name. For JSON/header/cookie extraction, edit the candidate JSON directly.
 
 **3. Provide auth state (optional session file).**
 
@@ -134,7 +178,8 @@ go run ./cmd/proofpipe metrics --run runs/verify
 - `pipeline/mutate.go` - injection-point mutation and negative-control derivation.
 - `pipeline/checks.go` - declarative checks over HTTP responses and callback hits.
 - `pipeline/contracts_web.go` - per-class proof templates.
-- `pipeline/verifier.go` - dedupe, worker pool, tiers, evidence/funnel/recipes, scope guard.
+- `pipeline/verifier.go` - dedupe, worker pool, chain execution, tiers, evidence/funnel/recipes, scope guard.
+- `pipeline/chain.go` - chain planning, placeholder substitution, extraction rules, step-selection helpers.
 - `pipeline/session.go` - session headers/cookies and one-shot login bootstrap.
 - `pipeline/har.go` - HAR and raw HTTP request import into candidates.
 - `pipeline/httpclient.go` - replay client with `--insecure` and `--proxy` support.
@@ -145,7 +190,7 @@ go run ./cmd/proofpipe metrics --run runs/verify
 
 ## Deliberately next
 
-- Multi-request PoC chains and dynamic CSRF/nonce extraction from login pages.
+- Login steps inside chains (CSRF/nonce extraction for the login request itself).
 - Reusable per-target environments: seeded data, cached sessions, snapshot/restore, warm pool.
 - More payloads per class (boolean/time-blind SQLi, stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
 - Persistent recipe library across runs (`--recipes`) and proof throughput per dollar.

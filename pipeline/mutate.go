@@ -145,22 +145,36 @@ func PointValue(req Request, point string) (value string, exists bool, err error
 	return "", false, fmt.Errorf("unsupported point %q", point)
 }
 
-// baselineControlRequest derives the negative control: the same captured
+// controlRequest derives the negative control for one request: the same
 // request with the exploit trigger removed. By default that is the original
 // captured value at the injection point, or removing the parameter/header if
 // it was absent. Candidates can override with hint.negative or
 // hint.negative_remove=true.
-func baselineControlRequest(c Candidate) (Request, error) {
-	if v, ok := c.Hint["negative"]; ok {
-		remove := strings.EqualFold(c.Hint["negative_remove"], "true")
-		return SetPoint(c.Request, c.Point, v, remove)
+func controlRequest(req Request, point string, hint map[string]string) (Request, error) {
+	if v, ok := hint["negative"]; ok {
+		remove := strings.EqualFold(hint["negative_remove"], "true")
+		return SetPoint(req, point, v, remove)
 	}
-	orig, exists, err := PointValue(c.Request, c.Point)
+	orig, exists, err := PointValue(req, point)
 	if err != nil {
 		return Request{}, err
 	}
-	if !exists || c.Hint["negative_remove"] == "true" {
-		return SetPoint(c.Request, c.Point, "", true)
+	if !exists || hint["negative_remove"] == "true" {
+		return SetPoint(req, point, "", true)
 	}
-	return SetPoint(c.Request, c.Point, orig, false)
+	return SetPoint(req, point, orig, false)
+}
+
+// baselineControlRequest is the single-request convenience wrapper.
+func baselineControlRequest(c Candidate) (Request, error) {
+	req := c.Request
+	if req.URL == "" && len(c.Chain) > 0 {
+		steps := effectiveSteps(c)
+		idx, err := targetStepIndex(c, steps)
+		if err != nil {
+			return Request{}, err
+		}
+		req = steps[idx].Request
+	}
+	return controlRequest(req, c.Point, c.Hint)
 }

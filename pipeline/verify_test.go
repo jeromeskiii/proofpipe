@@ -93,22 +93,26 @@ func TestDemoPipelineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run pipeline: %v", err)
 	}
-	if len(res.Findings) != 6 {
-		t.Fatalf("want 6 findings, got %d", len(res.Findings))
+	if len(res.Findings) != 7 {
+		t.Fatalf("want 7 findings, got %d", len(res.Findings))
 	}
 	for _, f := range res.Findings {
 		if f.Tier != TierVerified {
 			t.Errorf("%s (%s): tier=%s reason=%s", f.ID, f.Class, f.Tier, f.Reason)
 		}
-		if len(f.Evidence) != 3 {
-			t.Errorf("%s: want 3 evidence records (2 positive + 1 control), got %d", f.ID, len(f.Evidence))
+		wantEvidence := 3 // 2 positive replays + 1 negative control for single-step proofs
+		if f.ID == "demo-chain-idor" {
+			wantEvidence = 6 // 2 steps x (2 positive replays + 1 negative control)
+		}
+		if len(f.Evidence) != wantEvidence {
+			t.Errorf("%s: want %d evidence records, got %d", f.ID, wantEvidence, len(f.Evidence))
 		}
 	}
-	if res.Metrics.Verified != 6 || res.Metrics.Candidates != 6 {
+	if res.Metrics.Verified != 7 || res.Metrics.Candidates != 7 {
 		t.Fatalf("unexpected metrics: %+v", res.Metrics)
 	}
-	if len(res.Recipes) != 6 {
-		t.Fatalf("want 6 recipes, got %d", len(res.Recipes))
+	if len(res.Recipes) != 7 {
+		t.Fatalf("want 7 recipes, got %d", len(res.Recipes))
 	}
 	// Artifacts exist.
 	for _, name := range []string{"findings.json", "metrics.json", "recipes.json"} {
