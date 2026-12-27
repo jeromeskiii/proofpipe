@@ -183,7 +183,12 @@ func dedupeKey(c Candidate) string {
 		return c.Class + "|" + req.Method + "|" + req.URL + "|" + c.Point
 	}
 	// Ignore query string: the injection point already identifies the parameter.
-	return strings.ToLower(c.Class + "|" + req.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
+	class := c.Class
+	if strings.EqualFold(class, "sqli") {
+		// Different SQLi proof techniques on the same sink are distinct proofs.
+		class += "|" + sqliTechnique(c)
+	}
+	return strings.ToLower(class + "|" + req.Method + "|" + u.Scheme + "://" + u.Host + u.Path + "|" + c.Point)
 }
 
 func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, cb *CallbackServer, callbackBase string) Finding {

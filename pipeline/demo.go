@@ -146,6 +146,32 @@ func DemoCandidates(base string) []Candidate {
 			Hint: map[string]string{"payload": "'"},
 		},
 		{
+			ID:       "demo-sqli-boolean",
+			Class:    "sqli",
+			Title:    "Boolean-based blind SQL injection in item search",
+			Severity: "high",
+			Stack:    "python-sqlite",
+			Point:    "query:q",
+			Request: Request{
+				Method: "GET",
+				URL:    demoURL(base, "/search", map[string]string{"q": "widget"}),
+			},
+			Hint: map[string]string{"technique": "boolean"},
+		},
+		{
+			ID:       "demo-sqli-time",
+			Class:    "sqli",
+			Title:    "Time-based blind SQL injection in item search",
+			Severity: "high",
+			Stack:    "python-sqlite",
+			Point:    "query:q",
+			Request: Request{
+				Method: "GET",
+				URL:    demoURL(base, "/search", map[string]string{"q": "widget"}),
+			},
+			Hint: map[string]string{"technique": "time", "dialect": "sqlite", "delay_ms": "500"},
+		},
+		{
 			ID:       "demo-xss",
 			Class:    "xss",
 			Title:    "Reflected XSS in greeting page",

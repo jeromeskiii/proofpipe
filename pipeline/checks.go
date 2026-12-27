@@ -1,22 +1,30 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"fmt"
+	"html"
+	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 // Check kinds.
 const (
-	CheckStatusEq        = "status_eq"
-	CheckStatusIn        = "status_in"
-	CheckBodyContains    = "body_contains"
-	CheckBodyNotContains = "body_not_contains"
-	CheckBodyRegex       = "body_regex"
-	CheckBodyNotRegex    = "body_not_regex"
-	CheckCallbackHit     = "callback_hit"
-	CheckCallbackNotHit  = "callback_not_hit"
+	CheckStatusEq         = "status_eq"
+	CheckStatusIn         = "status_in"
+	CheckBodyContains     = "body_contains"
+	CheckBodyNotContains  = "body_not_contains"
+	CheckBodyRegex        = "body_regex"
+	CheckBodyNotRegex     = "body_not_regex"
+	CheckCallbackHit      = "callback_hit"
+	CheckCallbackNotHit   = "callback_not_hit"
+	CheckBodyDiffersFrom  = "body_differs_from"
+	CheckBodyEqualsFrom   = "body_equals_from"
+	CheckDurationDeltaGte = "duration_delta_gte"
+	CheckDurationDeltaLt  = "duration_delta_lt"
 )
 
 // EvalChecks returns true only if every check passes. Checks evaluate against
@@ -32,6 +40,23 @@ func EvalChecks(checks []Check, exec *chainExecution, cb *CallbackServer, cbMark
 			}
 			return false, fmt.Sprintf("step %q has no response", ch.Step)
 		}
+		if isCrossStepCheck(ch.Kind) {
+			other, otherOK := exec.responseFor(ch.OtherStep)
+			if !otherOK {
+				if ch.OtherStep == "" {
+					return false, fmt.Sprintf("%s requires other_step", ch.Kind)
+				}
+				return false, fmt.Sprintf("other_step %q has no response", ch.OtherStep)
+			}
+			passed, detail := evalCrossStepCheck(ch, resp, other)
+			if !passed {
+				if ch.Step != "" {
+					detail = fmt.Sprintf("step %q: %s", ch.Step, detail)
+				}
+				return false, detail
+			}
+			continue
+		}
 		if ok, detail := ch.Eval(resp, cb, cbMark); !ok {
 			if ch.Step != "" {
 				detail = fmt.Sprintf("step %q: %s", ch.Step, detail)
@@ -40,6 +65,92 @@ func EvalChecks(checks []Check, exec *chainExecution, cb *CallbackServer, cbMark
 		}
 	}
 	return true, ""
+}
+
+func isCrossStepCheck(kind string) bool {
+	switch kind {
+	case CheckBodyDiffersFrom, CheckBodyEqualsFrom, CheckDurationDeltaGte, CheckDurationDeltaLt:
+		return true
+	default:
+		return false
+	}
+}
+
+func evalCrossStepCheck(c Check, a, b Response) (bool, string) {
+	switch c.Kind {
+	case CheckBodyDiffersFrom, CheckBodyEqualsFrom:
+		ab := normalizeBodyForCompare(a.Body, c.Ignore)
+		bb := normalizeBodyForCompare(b.Body, c.Ignore)
+		differs := ab != bb
+		if c.Kind == CheckBodyDiffersFrom {
+			if differs {
+				return true, ""
+			}
+			return false, fmt.Sprintf("body matches step %q", c.OtherStep)
+		}
+		if !differs {
+			return true, ""
+		}
+		return false, fmt.Sprintf("body differs from step %q", c.OtherStep)
+	case CheckDurationDeltaGte, CheckDurationDeltaLt:
+		threshold, err := strconv.ParseInt(strings.TrimSpace(c.Value), 10, 64)
+		if err != nil || threshold < 0 {
+			return false, fmt.Sprintf("%s: bad threshold %q", c.Kind, c.Value)
+		}
+		delta := a.DurationMS - b.DurationMS
+		if c.Kind == CheckDurationDeltaGte {
+			if delta >= threshold {
+				return true, ""
+			}
+			return false, fmt.Sprintf("duration delta %dms < %dms", delta, threshold)
+		}
+		if delta < threshold {
+			return true, ""
+		}
+		return false, fmt.Sprintf("duration delta %dms >= %dms", delta, threshold)
+	default:
+		return false, fmt.Sprintf("unknown cross-step check kind %q", c.Kind)
+	}
+}
+
+// normalizeBodyForCompare removes probe payload strings (and common escaped
+// forms) before comparing two bodies, so merely reflecting the payload cannot
+// satisfy a boolean differential check.
+func normalizeBodyForCompare(body string, ignore []string) string {
+	if len(ignore) == 0 {
+		return strings.TrimSpace(body)
+	}
+	seen := make(map[string]bool)
+	var variants []string
+	for _, raw := range ignore {
+		if raw == "" {
+			continue
+		}
+		escapedJSON := ""
+		if b, err := json.Marshal(raw); err == nil && len(b) >= 2 {
+			escapedJSON = string(b[1 : len(b)-1])
+		}
+		queryEscaped := url.QueryEscape(raw)
+		for _, v := range []string{
+			raw,
+			html.EscapeString(raw),
+			queryEscaped,
+			strings.ReplaceAll(queryEscaped, "+", "%20"),
+			url.PathEscape(raw),
+			escapedJSON,
+		} {
+			if v != "" && !seen[v] {
+				seen[v] = true
+				variants = append(variants, v)
+			}
+		}
+	}
+	sort.Slice(variants, func(i, j int) bool { return len(variants[i]) > len(variants[j]) })
+	out := body
+	for _, v := range variants {
+		out = strings.ReplaceAll(out, v, "{{PAYLOAD}}")
+	}
+	return strings.TrimSpace(out)
 }
 
 // Eval runs a single check against a response and callback log.

@@ -95,6 +95,13 @@ type Check struct {
 	// Step optionally selects a step response by name or "#N"; empty means the
 	// final response of the chain.
 	Step string `json:"step,omitempty"`
+	// OtherStep selects the comparison step for cross-step checks such as
+	// body_differs_from, body_equals_from, duration_delta_gte, and
+	// duration_delta_lt.
+	OtherStep string `json:"other_step,omitempty"`
+	// Ignore lists probe payload strings to normalize out of bodies before a
+	// body comparison (including common URL/HTML/JSON escaped variants).
+	Ignore []string `json:"ignore,omitempty"`
 }
 
 // ProofPlan is a contract's concrete positive PoC and negative control.

@@ -51,10 +51,14 @@ func applyCheckStep(c Candidate, plan ProofPlan) ProofPlan {
 		return plan
 	}
 	for i := range plan.PositiveChecks {
-		plan.PositiveChecks[i].Step = step
+		if !isCrossStepCheck(plan.PositiveChecks[i].Kind) {
+			plan.PositiveChecks[i].Step = step
+		}
 	}
 	for i := range plan.NegativeChecks {
-		plan.NegativeChecks[i].Step = step
+		if !isCrossStepCheck(plan.NegativeChecks[i].Kind) {
+			plan.NegativeChecks[i].Step = step
+		}
 	}
 	return plan
 }
@@ -62,27 +66,7 @@ func applyCheckStep(c Candidate, plan ProofPlan) ProofPlan {
 func (w webContract) buildPlan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	switch w.class {
 	case "sqli":
-		payload := hintOr(c, "payload", "'")
-		pos, err := positiveChain(c, payload)
-		if err != nil {
-			return ProofPlan{}, err
-		}
-		neg, err := negativeChain(c)
-		if err != nil {
-			return ProofPlan{}, err
-		}
-		return ProofPlan{
-			Positive: pos,
-			Negative: neg,
-			PositiveChecks: []Check{
-				{Kind: CheckBodyRegex, Value: sqlErrorPattern},
-			},
-			NegativeChecks: []Check{
-				{Kind: CheckBodyNotRegex, Value: sqlErrorPattern},
-			},
-			Payload: payload,
-			Summary: fmt.Sprintf("error-based SQLi payload %q at %s", payload, c.Point),
-		}, nil
+		return planSQLi(c)
 
 	case "xss":
 		payload := hintOr(c, "payload", `<svg/onload=alert(1)>`)

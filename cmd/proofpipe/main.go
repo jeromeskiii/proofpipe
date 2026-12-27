@@ -392,6 +392,11 @@ func runImport(args []string) error {
 	marker := fs.String("marker", "", "hint.marker: expected proof marker (idor/auth_bypass/rce)")
 	otherID := fs.String("other-id", "", "hint.other_id: cross-object id for idor")
 	negative := fs.String("negative", "", "hint.negative: explicit negative control value")
+	technique := fs.String("technique", "", "sqli technique: error (default), boolean, or time")
+	dialect := fs.String("dialect", "", "sqli time-based dialect: sqlite, mysql, postgres, mssql, oracle")
+	delayMS := fs.String("delay-ms", "", "sqli time-based sleep milliseconds (default 1000)")
+	truePayload := fs.String("true-payload", "", "sqli boolean hint.true_payload override")
+	falsePayload := fs.String("false-payload", "", "sqli boolean hint.false_payload override")
 	chain := fs.Bool("chain", false, "combine matched HAR entries or raw request blocks into one multi-request chain")
 	targetStep := fs.String("target-step", "", "chain step to mutate: step name, #N, or empty for last")
 	var extractFlags stringList
@@ -407,20 +412,25 @@ func runImport(args []string) error {
 		return fmt.Errorf("--class and --point are required")
 	}
 	opts := pipeline.ImportOptions{
-		Class:      *class,
-		Point:      *point,
-		Severity:   *severity,
-		Stack:      *stack,
-		ID:         *id,
-		Title:      *title,
-		URLSubstr:  *urlSubstr,
-		Payload:    *payload,
-		Marker:     *marker,
-		OtherID:    *otherID,
-		Negative:   *negative,
-		Chain:      *chain,
-		TargetStep: *targetStep,
-		Extracts:   extractFlags,
+		Class:        *class,
+		Point:        *point,
+		Severity:     *severity,
+		Stack:        *stack,
+		ID:           *id,
+		Title:        *title,
+		URLSubstr:    *urlSubstr,
+		Payload:      *payload,
+		Marker:       *marker,
+		OtherID:      *otherID,
+		Negative:     *negative,
+		Technique:    *technique,
+		Dialect:      *dialect,
+		DelayMS:      *delayMS,
+		TruePayload:  *truePayload,
+		FalsePayload: *falsePayload,
+		Chain:        *chain,
+		TargetStep:   *targetStep,
+		Extracts:     extractFlags,
 	}
 	var candidates []pipeline.Candidate
 	var err error

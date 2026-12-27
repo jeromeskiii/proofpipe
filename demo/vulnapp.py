@@ -3,7 +3,7 @@
 
 Endpoints:
   /health                       health check
-  /search?q=                    SQL injection (sqlite LIKE query)
+  /search?q=                    SQL injection (sqlite LIKE query; error, boolean, and time proofs)
   /greet?name=                  reflected XSS
   /fetch?url=                   SSRF
   /api/invoice?id=              IDOR (no ownership check)
@@ -16,12 +16,15 @@ import json
 import sqlite3
 import subprocess
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 DB_LOCK = threading.Lock()
 CONN = sqlite3.connect(":memory:", check_same_thread=False)
+# Time-based SQLi proofs use sleep(seconds) in the injected WHERE clause.
+CONN.create_function("sleep", 1, lambda seconds: (time.sleep(float(seconds)), 1)[1])
 CONN.execute("CREATE TABLE items(name TEXT)")
 CONN.executemany("INSERT INTO items(name) VALUES (?)", [("widget",), ("gadget",), ("sprocket",)])
 CONN.execute(

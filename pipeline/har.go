@@ -9,20 +9,25 @@ import (
 
 // ImportOptions selects captured traffic and annotates imported candidates.
 type ImportOptions struct {
-	Class      string
-	Point      string
-	Severity   string
-	Stack      string
-	ID         string
-	Title      string
-	URLSubstr  string
-	Payload    string
-	Marker     string
-	OtherID    string
-	Negative   string
-	Chain      bool     // combine matched HAR entries (or raw blocks) into one chain
-	TargetStep string   // step name, "#N", or last
-	Extracts   []string // STEP:NAME=REGEX specs, e.g. "#1:token=name=\"csrf\" value=\"([^\"]+)\""
+	Class        string
+	Point        string
+	Severity     string
+	Stack        string
+	ID           string
+	Title        string
+	URLSubstr    string
+	Payload      string
+	Marker       string
+	OtherID      string
+	Negative     string
+	Technique    string   // sqli: error (default), boolean, or time
+	Dialect      string   // sqli time: sqlite, mysql, postgres, mssql, oracle
+	DelayMS      string   // sqli time: sleep milliseconds (default 1000)
+	TruePayload  string   // sqli boolean: hint.true_payload
+	FalsePayload string   // sqli boolean: hint.false_payload
+	Chain        bool     // combine matched HAR entries (or raw blocks) into one chain
+	TargetStep   string   // step name, "#N", or last
+	Extracts     []string // STEP:NAME=REGEX specs, e.g. "#1:token=name=\"csrf\" value=\"([^\"]+)\""
 }
 
 type harDoc struct {
@@ -206,6 +211,21 @@ func importHints(opts ImportOptions) map[string]string {
 	}
 	if opts.Negative != "" {
 		h["negative"] = opts.Negative
+	}
+	if opts.Technique != "" {
+		h["technique"] = opts.Technique
+	}
+	if opts.Dialect != "" {
+		h["dialect"] = opts.Dialect
+	}
+	if opts.DelayMS != "" {
+		h["delay_ms"] = opts.DelayMS
+	}
+	if opts.TruePayload != "" {
+		h["true_payload"] = opts.TruePayload
+	}
+	if opts.FalsePayload != "" {
+		h["false_payload"] = opts.FalsePayload
 	}
 	if len(h) == 0 {
 		return nil

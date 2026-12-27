@@ -11,9 +11,9 @@ go test ./...
 go run ./cmd/proofpipe demo --out runs/demo
 ```
 
-`demo` starts `demo/vulnapp.py` (stdlib Python + sqlite), runs all six web contracts against it, and writes `findings.json`, `metrics.json`, and `recipes.json`.
+`demo` starts `demo/vulnapp.py` (stdlib Python + sqlite), runs all six web contracts against it (including error-, boolean-, and time-based SQLi), and writes `findings.json`, `metrics.json`, and `recipes.json`.
 
-Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0` (six single-request proofs plus one two-step CSRF-token chain).
+Expected demo funnel: `candidates=9 verified=9 reproduced=0 flaky=0 unverified=0` (eight single-request proofs plus one two-step CSRF-token chain).
 
 ## The pipeline
 
@@ -24,14 +24,16 @@ Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0
 3. **Negative control runs only after the positive repeats.** The same chain with the exploit trigger removed from the target step must not exhibit the effect. Every other step (token fetch, setup, auth) still runs identically.
    - control clean -> `verified`
    - control also shows the effect -> `reproduced` (demoted, counted as a control failure)
-4. **Dedupe before proving.** Same class + scheme/host/path + injection point collapses to one proof.
+4. **Dedupe before proving.** Same class (plus SQLi technique) + scheme/host/path + injection point collapses to one proof.
 5. **Outputs.** Every replay's request/response is stored as evidence in `findings.json` (tagged with `sequence` and chain `step`); funnel stats go to `metrics.json`; verified proofs are remembered in `recipes.json` keyed by class/stack/point/payload/step-count.
 
 ## Web contracts (v1)
 
 | Class | Default positive payload | Positive check | Negative control |
 | --- | --- | --- | --- |
-| `sqli` | `'` (override `hint.payload`) | SQL error regex in body | original request, no SQL error |
+| `sqli` (error) | `'` (override `hint.payload`) | SQL error regex in body | original request, no SQL error |
+| `sqli` (boolean) | derived true/false condition probes | 200 + bodies differ after stripping probe payloads | baseline bodies equal |
+| `sqli` (time) | dialect sleep payload | delay delta >= threshold vs in-chain baseline | baseline delay delta < threshold |
 | `xss` | `<svg/onload=alert(1)>` | 200 + raw payload in body | original request, payload absent |
 | `ssrf` | callback URL `http://127.0.0.1:<port>/cb/<token>` | callback hit during replay | original request, no new callback |
 | `idor` | `hint.other_id` | 200 body contains `hint.marker` | original object, marker absent |
@@ -41,6 +43,13 @@ Expected demo funnel: `candidates=7 verified=7 reproduced=0 flaky=0 unverified=0
 Injection points: `query:<name>`, `header:<name>`, `body:<field>` (form-encoded), `path`.
 
 SSRF callback checks are scoped per attempt using a callback log mark and a unique callback path, so a hit from one replay never contaminates another attempt or the negative control.
+
+### SQLi techniques
+
+Select the proof mode with `hint.technique`: `error` (default), `boolean`, or `time`.
+
+- **Boolean-based:** builds paired true/false probes from the captured value (`widget' AND 1=1-- ` / `widget' AND 1=2-- `). Override with `hint.true_payload` and `hint.false_payload`; `hint.quote` changes the breakout quote (numeric captured values skip the quote automatically; use `"none"` to force none), and `hint.comment` overrides the default `-- `. The positive chain runs true then false and requires status 200 for both plus differing bodies after stripping rendered probe payloads (raw, URL-escaped, HTML-escaped, and JSON-escaped forms), so reflection alone does not verify. The negative control repeats the baseline request twice and requires equal bodies.
+- **Time-based:** builds a dialect sleep payload from `hint.dialect` (or infers it from `stack` for `sqlite`, `mysql`, `postgres`, `mssql`, and `oracle`), or uses `hint.time_payload` / `hint.delay_payload` verbatim. `hint.delay_ms` defaults to `1000`; the timing threshold defaults to 60% of the delay (minimum 50ms) and can be overridden with `hint.delay_threshold_ms`. The positive chain runs a baseline request then the delayed request and requires a duration delta at or above the threshold; the negative control requires the baseline delta to stay below it. The demo SQLite app registers a `sleep(seconds)` UDF; real SQLite targets without `sleep()` should supply `hint.time_payload`.
 
 ## Multi-request proof chains
 
@@ -91,7 +100,7 @@ proofpipe import --raw request.txt --base-url https://target.test \
   --class xss --point query:q --out candidates.json
 ```
 
-Import flags map to contract hints: `--payload`, `--marker`, `--other-id`, `--negative`, plus `--id`, `--title`, `--severity`, `--stack`. Captured headers, cookies, and bodies are preserved; `Host`, `Content-Length`, `Connection`, and HTTP/2 pseudo-headers are dropped so replay is faithful.
+Import flags map to contract hints: `--payload`, `--marker`, `--other-id`, `--negative`, `--technique`, `--dialect`, `--delay-ms`, `--true-payload`, `--false-payload`, plus `--id`, `--title`, `--severity`, `--stack`. Captured headers, cookies, and bodies are preserved; `Host`, `Content-Length`, `Connection`, and HTTP/2 pseudo-headers are dropped so replay is faithful.
 
 For multi-request flows, combine matching HAR entries or raw request blocks (separated by `###` lines) into one chain and add extraction rules:
 
@@ -244,6 +253,7 @@ go run ./cmd/proofpipe metrics --run runs/verify
 - `pipeline/mutate.go` - injection-point mutation and negative-control derivation.
 - `pipeline/checks.go` - declarative checks over HTTP responses and callback hits.
 - `pipeline/contracts_web.go` - per-class proof templates.
+- `pipeline/sqli.go` - error-, boolean-, and time-based SQLi proof planners and payload builders.
 - `pipeline/verifier.go` - dedupe, worker pool, chain execution, tiers, evidence/funnel/recipes, scope guard.
 - `pipeline/chain.go` - chain planning, placeholder substitution, extraction rules, step-selection helpers.
 - `pipeline/environment.go` - per-target environment loading, lifecycle hooks, health checks, session cache, recipes/runs layout.
@@ -258,6 +268,6 @@ go run ./cmd/proofpipe metrics --run runs/verify
 ## Deliberately next
 
 - Login steps inside chains (CSRF/nonce extraction for the login request itself).
-- More payloads per class (boolean/time-blind SQLi, stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
+- More payloads per class (stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
 - Persistent recipe library across runs (`--recipes`) and proof throughput per dollar.
 - Control assertions on server-side state (DB rows, logs) where available.
