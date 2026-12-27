@@ -36,6 +36,7 @@ type Evidence struct {
 // Step is one request in a proof chain.
 type Step struct {
 	Name    string    `json:"name,omitempty"`
+	Session string    `json:"session,omitempty"` // optional named session profile
 	Request Request   `json:"request"`
 	Extract []Extract `json:"extract,omitempty"`
 }
@@ -58,14 +59,17 @@ type Chain struct {
 
 // Candidate is an unverified finding handed to the pipeline.
 type Candidate struct {
-	ID       string            `json:"id"`
-	Class    string            `json:"class"` // sqli, xss, ssrf, idor, auth_bypass, rce
-	Title    string            `json:"title"`
-	Severity string            `json:"severity,omitempty"`
-	Stack    string            `json:"stack,omitempty"`
-	Point    string            `json:"point"` // query:<name>, header:<name>, body:<field>, path
-	Request  Request           `json:"request"`
-	Hint     map[string]string `json:"hint,omitempty"`
+	ID       string  `json:"id"`
+	Class    string  `json:"class"` // sqli, xss, ssrf, idor, auth_bypass, rce
+	Title    string  `json:"title"`
+	Severity string  `json:"severity,omitempty"`
+	Stack    string  `json:"stack,omitempty"`
+	Point    string  `json:"point"` // query:<name>, header:<name>, cookie:<name>, body:<field>, json:<path>, path
+	Request  Request `json:"request"`
+	// Session selects a named session profile for every chain step that does
+	// not set one. Empty uses the default/top-level session.
+	Session string            `json:"session,omitempty"`
+	Hint    map[string]string `json:"hint,omitempty"`
 	// Chain enables multi-request proofs. When empty, Request is used as a
 	// single-step chain.
 	Chain []Step `json:"chain,omitempty"`
@@ -102,6 +106,10 @@ type Check struct {
 	// Ignore lists probe payload strings to normalize out of bodies before a
 	// body comparison (including common URL/HTML/JSON escaped variants).
 	Ignore []string `json:"ignore,omitempty"`
+	// Target is the header name or JSON path for header_*/json_path_* checks.
+	Target string `json:"target,omitempty"`
+	// Command is the shell command for state_contains/state_not_contains checks.
+	Command string `json:"command,omitempty"`
 }
 
 // ProofPlan is a contract's concrete positive PoC and negative control.
@@ -209,4 +217,7 @@ type Config struct {
 	// BeforeChain runs before every chain attempt (each positive run and the
 	// negative control). Per-target environments use it to restore snapshots.
 	BeforeChain func(ctx context.Context) error
+	// StateRunner executes hint.state_command probes for server-side state
+	// assertions. Nil runs commands with sh -c in the current directory.
+	StateRunner StateRunner
 }

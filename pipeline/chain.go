@@ -20,7 +20,7 @@ func effectiveSteps(c Candidate) []Step {
 	if len(c.Chain) > 0 {
 		return cloneSteps(c.Chain)
 	}
-	return []Step{{Name: "request", Request: cloneRequest(c.Request)}}
+	return []Step{{Name: "request", Session: c.Session, Request: cloneRequest(c.Request)}}
 }
 
 func cloneSteps(steps []Step) []Step {
@@ -28,6 +28,7 @@ func cloneSteps(steps []Step) []Step {
 	for i, s := range steps {
 		out[i] = Step{
 			Name:    s.Name,
+			Session: s.Session,
 			Request: cloneRequest(s.Request),
 		}
 		if len(s.Extract) > 0 {

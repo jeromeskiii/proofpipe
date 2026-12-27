@@ -40,7 +40,11 @@ Expected demo funnel: `candidates=9 verified=9 reproduced=0 flaky=0 unverified=0
 | `auth_bypass` | `127.0.0.1` on `header:X-Forwarded-For` | 200 + `hint.marker` | header removed, marker absent / 401-403 |
 | `rce` | `127.0.0.1;id` | body contains `uid=` | original request, marker absent |
 
-Injection points: `query:<name>`, `header:<name>`, `body:<field>` (form-encoded), `path`.
+Injection points: `query:<name>`, `header:<name>`, `cookie:<name>`, `body:<field>` (form-encoded), `json:<path>` (dot/bracket path such as `user.id` or `items[0].name`), `path`.
+
+- `cookie:<name>` edits the request's `Cookie` header value directly, preserving unrelated cookies and their order.
+- `json:<path>` parses the request body as JSON (`Content-Type` must be JSON, or is set to `application/json`) and updates the value at the path. Original scalar types are preserved when possible, so a captured numeric id stays numeric when restored for the negative control; injected values that are not valid JSON numbers/booleans become strings.
+- `header:<name>` and `cookie:<name>` controls restore the captured value or remove the entry if it was absent.
 
 SSRF callback checks are scoped per attempt using a callback log mark and a unique callback path, so a hit from one replay never contaminates another attempt or the negative control.
 
@@ -83,6 +87,25 @@ A candidate can carry `chain` instead of `request`. Steps run in order; `point` 
 - Cookies set by an earlier step are sent automatically on later steps within the same chain run. If a step sets a cookie with the same name as one in a captured `Cookie` header, the fresh cookie from the jar wins.
 - Checks evaluate the final step response by default. Set `check_step` on the candidate (or `hint.check_step`) to assert against an earlier named step (`"first"` or `"#1"`).
 - Evidence records every step for both positive runs and the negative control.
+
+### Declarative check kinds
+
+Besides status/body/callback checks and the cross-step SQLi checks, checks support structured response assertions and server-side state:
+
+- `header_equals`, `header_contains`: set `target` to the header name and `value` to the expected value/substring.
+- `json_path_equals`, `json_path_contains`: set `target` to a JSON dot/bracket path (`user.id`, `items[0].name`) and `value` to the expected scalar/substring. Responses must be valid JSON.
+- `state_contains`, `state_not_contains`: run the shell command in `command` and test its combined output for `value`. Non-zero exit codes are normal (for example, `grep` returning 1 for no match); only command start/timeout failures are errors.
+
+Any web contract also accepts server-side state assertions through candidate hints:
+
+```json
+"hint": {
+  "state_command": "sqlite3 app.db \"SELECT body FROM notes ORDER BY id DESC LIMIT 1\"",
+  "state_marker": "injected-marker"
+}
+```
+
+When `state_command` is set, the pipeline appends a `state_contains` positive check and a `state_not_contains` negative check for `state_marker` (falling back to `hint.marker`, then the planned payload). For environments the command runs in the environment directory with `PROOFPIPE_ENV_NAME`, `PROOFPIPE_ENV_DIR`, and `PROOFPIPE_BASE_URL` available; outside an environment it runs in the current directory. This works for DB rows, log files, queue files, and other target-side state that the restore hook resets between attempts.
 
 ## Real targets
 
@@ -131,6 +154,42 @@ proofpipe import --har flow.har --chain --url-substr /ticket \
 
 `login` runs once per run and every `Set-Cookie` (including redirects) is harvested into the session. Session headers and cookies are merged into each candidate request; values already present in the captured request win.
 
+**Login CSRF / multi-step login:** use `login_chain` instead of `login` (same step/`extract`/`{{name}}` format as proof chains). For example, fetch the login form, extract its CSRF token, then POST it with cookies from step 1:
+
+```json
+{
+  "login_chain": [
+    {
+      "name": "login-form",
+      "request": { "method": "GET", "url": "https://target.test/login" },
+      "extract": [{ "name": "csrf", "pattern": "name=\"csrf\" value=\"([^\"]+)\"" }]
+    },
+    {
+      "name": "login-submit",
+      "request": {
+        "method": "POST",
+        "url": "https://target.test/login",
+        "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+        "body": "user=alice&password=secret&csrf={{urlquery:csrf}}"
+      }
+    }
+  ]
+}
+```
+
+**401 re-login:** when a replayed step gets HTTP 401 and the session has `login` or `login_chain`, the pipeline refreshes the session once and retries that step with fresh cookies. Concurrent workers share one refresh. Environment-cached sessions keep the login recipe, so warm environments can re-login too.
+
+**Multiple identities:** add named profiles under `sessions` and select them with `session` on a candidate or chain step. Each profile has its own headers, cookies, login recipe, and per-chain cookie jar. A candidate-level `session` is the default for its steps; a step-level `session` overrides it. Profiles are independent from the top-level default session.
+
+```json
+{
+  "sessions": {
+    "alice": { "headers": { "X-User": "alice" }, "cookies": { "sid": "alice-sid" } },
+    "bob":   { "headers": { "X-User": "bob" },   "cookies": { "sid": "bob-sid" } }
+  }
+}
+```
+
 **4. Verify against the live target.**
 
 ```bash
@@ -176,12 +235,10 @@ environments/demo/
   "allowed_hosts": ["127.0.0.1"],
   "headers": { "Authorization": "Bearer ..." },
   "cookies": { "sid": "..." },
-  "login": {
-    "method": "POST",
-    "url": "/login",
-    "headers": { "Content-Type": "application/x-www-form-urlencoded" },
-    "body": "username=alice&password=secret"
-  },
+  "login_chain": [
+    { "name": "form", "request": { "method": "GET", "url": "/login" }, "extract": [{ "name": "csrf", "pattern": "value=\"([^\"]+)\"" }] },
+    { "name": "submit", "request": { "method": "POST", "url": "/login", "headers": { "Content-Type": "application/x-www-form-urlencoded" }, "body": "user=alice&csrf={{csrf}}&password=${TARGET_PASSWORD}" } }
+  ],
   "insecure": false,
   "proxy": "",
   "timeout": "10s",
@@ -203,7 +260,9 @@ environments/demo/
 
 - **Relative URLs:** candidate `request.url` and `chain[].request.url` starting with `/` resolve against `base_url`.
 - **Scope:** `allowed_hosts` defaults to the `base_url` host:port (or hostname when no port is present) when omitted, and applies to initial requests, redirects, and login. Off-target requests are demoted or rejected before sending.
-- **Auth cache:** `login` (relative URLs resolve against `base_url`) runs once; harvested cookies and `updated_at` are saved to `session.json` (never login credentials, file mode `0600`). Later runs reuse the cache until `session_ttl` expires, then log in again. `env down` deletes the cache, and cold provisioning always logs in fresh. Env headers/cookies are merged into every step.
+- **Auth cache:** `login` or `login_chain` (relative URLs resolve against `base_url`) runs once; harvested cookies and `updated_at` are saved to `session.json` (never login credentials, file mode `0600`). Later runs reuse the cache until `session_ttl` expires, then log in again. The login recipe stays attached to the prepared session so a 401 replay can re-authenticate without a cold start. `env down` deletes the cache, and cold provisioning always logs in fresh. Env headers/cookies are merged into every step.
+- **Secrets:** environment string fields support `${VAR}` interpolation from process environment variables (`base_url`, URLs, headers, cookies, login/login_chain bodies and headers, hook `env` values and directories). A referenced but unset variable fails environment loading loudly. Hook commands are left for the shell, so they can expand environment variables normally.
+- **State probes:** `state_contains`/`state_not_contains` checks and `hint.state_command` run with `sh -c` in the environment directory with `PROOFPIPE_ENV_NAME`, `PROOFPIPE_ENV_DIR`, and `PROOFPIPE_BASE_URL` set.
 - **Lifecycle hooks:** `setup` runs from cold before `start`; `start` launches a long-running target in its own process group (stdout/stderr go to `target.log`, which is included in failure errors); health waits on `health_url` (relative paths resolve against `base_url`, 2xx/3xx) or `base_url` (any HTTP response when no health URL). `teardown` runs on `env down` and when cold provisioning fails; setup-only environments count as provisioned and are torn down by `verify --env`.
 - **Snapshots:** `snapshot` runs once after setup/start/login. `restore` runs before **every chain attempt** (each positive replay and the negative control), giving each proof a clean target state. With `restore` configured, workers default to 1 unless `workers` is set explicitly.
 - **Durable state:** verified recipes and run outputs live in the environment directory, not a throwaway run folder.
@@ -250,24 +309,27 @@ go run ./cmd/proofpipe metrics --run runs/verify
 ## Layout
 
 - `pipeline/types.go` - Candidate, Request/Response, Evidence, ProofPlan, Check, Finding, Metrics, Recipe.
-- `pipeline/mutate.go` - injection-point mutation and negative-control derivation.
-- `pipeline/checks.go` - declarative checks over HTTP responses and callback hits.
+- `pipeline/mutate.go` - injection-point mutation (query/header/cookie/form/JSON/path) and negative-control derivation.
+- `pipeline/checks.go` - declarative checks over HTTP responses, JSON paths, headers, callbacks, and state output.
+- `pipeline/state.go` - server-side state probe runner.
 - `pipeline/contracts_web.go` - per-class proof templates.
 - `pipeline/sqli.go` - error-, boolean-, and time-based SQLi proof planners and payload builders.
 - `pipeline/verifier.go` - dedupe, worker pool, chain execution, tiers, evidence/funnel/recipes, scope guard.
 - `pipeline/chain.go` - chain planning, placeholder substitution, extraction rules, step-selection helpers.
 - `pipeline/environment.go` - per-target environment loading, lifecycle hooks, health checks, session cache, recipes/runs layout.
-- `pipeline/session.go` - session headers/cookies and one-shot login bootstrap.
+- `pipeline/session.go` - session headers/cookies, login chains, named multi-session profiles, 401 re-login.
 - `pipeline/har.go` - HAR and raw HTTP request import into candidates.
 - `pipeline/httpclient.go` - replay client with `--insecure` and `--proxy` support.
 - `pipeline/callback.go` - local callback listener for SSRF proofs.
 - `pipeline/demo.go` - demo target launcher and demo candidates.
 - `cmd/proofpipe/main.go` - `demo`, `import`, `env`, `verify`, `metrics`.
 - `demo/vulnapp.py` - intentionally vulnerable target for the demo/tests.
+- `.github/workflows/ci.yml` - `go vet`, `go test -race`, and a demo smoke run.
+- `.coderabbit.yaml` - quiet CodeRabbit starter plus six warning-mode custom pre-merge checks.
 
 ## Deliberately next
 
-- Login steps inside chains (CSRF/nonce extraction for the login request itself).
-- More payloads per class (stored XSS, SSRF via redirect/cloud metadata) and an LLM verifier fallback only for novel classes.
-- Persistent recipe library across runs (`--recipes`) and proof throughput per dollar.
-- Control assertions on server-side state (DB rows, logs) where available.
+- More contracts (XXE, SSTI, CSRF, NoSQLi) and pluggable contract registration.
+- Browser-verified XSS and response diffs/stateful checks beyond contains/equals.
+- Secret-manager lookup instead of process environment interpolation.
+- Proof throughput per dollar and release packaging/versioning.

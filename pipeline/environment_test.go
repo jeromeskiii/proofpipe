@@ -234,7 +234,7 @@ func TestEnvironmentSessionCache(t *testing.T) {
 	if loginCalls.Load() != 1 {
 		t.Fatalf("want 1 login on first up, got %d", loginCalls.Load())
 	}
-	if up.Session == nil || up.Session.Cookies["sid"] != "ok" || up.Session.Login != nil {
+	if up.Session == nil || up.Session.Cookies["sid"] != "ok" || up.Session.Login == nil || !up.Session.Prepared {
 		t.Fatalf("unexpected prepared session: %+v", up.Session)
 	}
 	// The cache must contain harvested cookies only, never login credentials,
@@ -305,7 +305,7 @@ func TestEnvironmentSessionCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached.UpdatedAt = time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
-	data, _ = json.MarshalIndent(cached, "", "  ")
+	data, _ = json.MarshalIndent(&cached, "", "  ")
 	if err := os.WriteFile(filepath.Join(envDir, "session.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestEnvironmentSessionCache(t *testing.T) {
 	if loginCalls.Load() != 2 {
 		t.Fatalf("want re-login after cache expiry, login calls=%d", loginCalls.Load())
 	}
-	if up3.Session == nil || up3.Session.Cookies["sid"] != "ok" || up3.Session.Login != nil {
+	if up3.Session == nil || up3.Session.Cookies["sid"] != "ok" || up3.Session.Login == nil || !up3.Session.Prepared {
 		t.Fatalf("re-login session invalid: %+v", up3.Session)
 	}
 
@@ -366,5 +366,141 @@ func TestEnvironmentStartFailureIncludesLogTail(t *testing.T) {
 	st := env.readState()
 	if st.Status == "up" {
 		t.Fatalf("failed start should not leave state up: %+v", st)
+	}
+}
+
+func TestEnvironmentSecretInterpolationAndStateRunner(t *testing.T) {
+	const (
+		baseEnv   = "PROOFPIPE_TEST_BASE_URL"
+		tokenEnv  = "PROOFPIPE_TEST_TOKEN"
+		passEnv   = "PROOFPIPE_TEST_PASS"
+		cookieEnv = "PROOFPIPE_TEST_COOKIE"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte("ok"))
+		case "/login":
+			if r.Header.Get("Authorization") != "Bearer tok123" {
+				http.Error(w, "missing auth", http.StatusUnauthorized)
+				return
+			}
+			_ = r.ParseForm()
+			if r.Form.Get("user") != "alice" || r.Form.Get("pass") != "p@ss" {
+				http.Error(w, "bad credentials", http.StatusForbidden)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "good", Path: "/"})
+			_, _ = w.Write([]byte("ok"))
+		case "/protected":
+			ck, err := r.Cookie("sid")
+			static, serr := r.Cookie("static")
+			if err != nil || ck.Value != "good" || serr != nil || static.Value != "ckval" ||
+				r.Header.Get("Authorization") != "Bearer tok123" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte("protected:" + r.URL.Query().Get("q")))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv(baseEnv, srv.URL)
+	t.Setenv(tokenEnv, "tok123")
+	t.Setenv(passEnv, "p@ss")
+	t.Setenv(cookieEnv, "ckval")
+
+	envDir := t.TempDir()
+	cfg := map[string]any{
+		"name":       "secret-env",
+		"base_url":   "${" + baseEnv + "}",
+		"health_url": "/health",
+		"headers":    map[string]string{"Authorization": "Bearer ${" + tokenEnv + "}"},
+		"cookies":    map[string]string{"static": "${" + cookieEnv + "}"},
+		"login": map[string]any{
+			"method":  "POST",
+			"url":     "/login",
+			"headers": map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+			"body":    "user=alice&pass=${" + passEnv + "}",
+		},
+		"hooks": map[string]any{
+			"snapshot": map[string]any{
+				"command": "true",
+				"env":     map[string]string{"SECRET": "${" + tokenEnv + "}"},
+			},
+		},
+	}
+	data, _ := json.MarshalIndent(cfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(envDir, "environment.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env, err := LoadEnvironment(envDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.BaseURL != srv.URL || env.Headers["Authorization"] != "Bearer tok123" ||
+		env.Cookies["static"] != "ckval" || env.Login.Body != "user=alice&pass=p@ss" ||
+		env.Login.URL != srv.URL+"/login" || env.Hooks.Snapshot.Env["SECRET"] != "tok123" {
+		t.Fatalf("secrets not expanded: %+v", env)
+	}
+
+	ctx := context.Background()
+	up, err := env.Up(ctx)
+	if err != nil {
+		t.Fatalf("up: %v", err)
+	}
+	if up.Session == nil || up.Session.Cookies["sid"] != "good" {
+		t.Fatalf("login with expanded secrets failed: %+v", up.Session)
+	}
+	cfgOut, err := env.ConfigFor(up.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgOut.StateRunner == nil {
+		t.Fatal("environment config missing state runner")
+	}
+	out, err := cfgOut.StateRunner(ctx, `printf '%s|' "$PROOFPIPE_ENV_NAME"; test -f environment.json && printf 'in-env-dir'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "secret-env|in-env-dir" {
+		t.Fatalf("state runner env/dir = %q", out)
+	}
+
+	c := Candidate{
+		ID: "secret-env-xss", Class: "xss", Point: "query:q",
+		Request: Request{Method: "GET", URL: "/protected?q=hello"},
+		Hint:    map[string]string{"payload": "secret-probe"},
+	}
+	res, err := New(cfgOut).Run(ctx, []Candidate{c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Findings[0].Tier != TierVerified {
+		t.Fatalf("tier=%s reason=%s", res.Findings[0].Tier, res.Findings[0].Reason)
+	}
+	if err := env.Down(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// A missing referenced secret fails loudly at load time.
+	const missingEnv = "PROOFPIPE_TEST_MISSING_SECRET_9F3"
+	if old, ok := os.LookupEnv(missingEnv); ok {
+		os.Unsetenv(missingEnv)
+		defer os.Setenv(missingEnv, old)
+	}
+	badDir := t.TempDir()
+	bad := map[string]any{
+		"name":     "missing-secret",
+		"base_url": "http://127.0.0.1:1",
+		"headers":  map[string]string{"X-Token": "${" + missingEnv + "}"},
+	}
+	data, _ = json.MarshalIndent(bad, "", "  ")
+	if err := os.WriteFile(filepath.Join(badDir, "environment.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadEnvironment(badDir); err == nil || !strings.Contains(err.Error(), "unset variable ${"+missingEnv+"}") {
+		t.Fatalf("want missing secret error, got %v", err)
 	}
 }

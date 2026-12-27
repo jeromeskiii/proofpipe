@@ -52,10 +52,8 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		return nil, fmt.Errorf("create run dir: %w", err)
 	}
 
-	if p.cfg.Session != nil {
-		if err := p.cfg.Session.Bootstrap(ctx, p.client(), p.cfg.Timeout); err != nil {
-			return nil, fmt.Errorf("bootstrap session: %w", err)
-		}
+	if err := p.bootstrapSessions(ctx); err != nil {
+		return nil, err
 	}
 
 	cb, err := NewCallbackServerAt(p.cfg.CallbackListen)
@@ -83,19 +81,19 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 			if p.cfg.BaseURL != "" && strings.HasPrefix(req.URL, "/") {
 				req.URL = strings.TrimRight(p.cfg.BaseURL, "/") + req.URL
 			}
-			if p.cfg.Session != nil {
-				req = p.cfg.Session.Apply(req)
-			}
 			return req
 		}
 		if len(c.Chain) == 0 && strings.TrimSpace(c.Request.URL) != "" {
-			c.Chain = []Step{{Name: "request", Request: c.Request}}
+			c.Chain = []Step{{Name: "request", Session: c.Session, Request: c.Request}}
 		}
 		// Clone before normalizing so caller-owned slices are never mutated.
 		if len(c.Chain) > 0 {
 			c.Chain = cloneSteps(c.Chain)
 		}
 		for j := range c.Chain {
+			if c.Chain[j].Session == "" {
+				c.Chain[j].Session = c.Session
+			}
 			c.Chain[j].Request = normalizeRequest(c.Chain[j].Request)
 		}
 		if c.Request.URL != "" {
@@ -276,10 +274,11 @@ func (p *Pipeline) verifyCandidate(ctx context.Context, c Candidate, cb *Callbac
 
 // chainExecution is the outcome of replaying one proof chain.
 type chainExecution struct {
-	Evidence   []Evidence
-	Final      Response
-	FailedStep string
-	Err        error
+	Evidence     []Evidence
+	Final        Response
+	FailedStep   string
+	Err          error
+	StateOutputs map[string]StateResult
 }
 
 func (e *chainExecution) responseFor(step string) (Response, bool) {
@@ -358,31 +357,167 @@ func reconcileJarCookies(req Request, jar http.CookieJar) Request {
 	return out
 }
 
+// resolveSessionURLs makes relative login endpoints usable against BaseURL.
+func resolveSessionURLs(s *Session, baseURL string) {
+	if s == nil || strings.TrimSpace(baseURL) == "" {
+		return
+	}
+	base := strings.TrimRight(baseURL, "/")
+	if s.Login != nil && strings.HasPrefix(s.Login.URL, "/") {
+		s.Login.URL = base + s.Login.URL
+	}
+	for i := range s.LoginChain {
+		if strings.HasPrefix(s.LoginChain[i].Request.URL, "/") {
+			s.LoginChain[i].Request.URL = base + s.LoginChain[i].Request.URL
+		}
+	}
+	for _, prof := range s.Sessions {
+		resolveSessionURLs(prof, base)
+	}
+}
+
+func (p *Pipeline) bootstrapSessions(ctx context.Context) error {
+	if p.cfg.Session == nil {
+		return nil
+	}
+	if err := p.bootstrapSessionTree(ctx, p.cfg.Session); err != nil {
+		return fmt.Errorf("bootstrap session: %w", err)
+	}
+	return nil
+}
+
+func (p *Pipeline) bootstrapSessionTree(ctx context.Context, s *Session) error {
+	resolveSessionURLs(s, p.cfg.BaseURL)
+	if !s.isPrepared() {
+		if err := s.Bootstrap(ctx, p.client(), p.cfg.Timeout); err != nil {
+			return err
+		}
+	}
+	names := make([]string, 0, len(s.Sessions))
+	for name := range s.Sessions {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		prof := s.Sessions[name]
+		if prof == nil {
+			return fmt.Errorf("session profile %q is empty", name)
+		}
+		if err := p.bootstrapSessionTree(ctx, prof); err != nil {
+			return fmt.Errorf("session profile %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) sessionFor(name string) (*Session, error) {
+	if name == "" {
+		return p.cfg.Session, nil
+	}
+	if p.cfg.Session == nil || p.cfg.Session.Sessions == nil {
+		return nil, fmt.Errorf("unknown session %q", name)
+	}
+	prof, ok := p.cfg.Session.Sessions[name]
+	if !ok || prof == nil {
+		return nil, fmt.Errorf("unknown session %q", name)
+	}
+	return prof, nil
+}
+
 func (p *Pipeline) executeChain(ctx context.Context, chain Chain, seq string) chainExecution {
 	var exec chainExecution
 	if len(chain.Steps) == 0 {
 		exec.Err = fmt.Errorf("empty proof chain")
 		return exec
 	}
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		exec.Err = err
-		return exec
+	baseClient := *p.client()
+	jars := map[string]http.CookieJar{}
+	getJar := func(name string) (http.CookieJar, error) {
+		if j, ok := jars[name]; ok {
+			return j, nil
+		}
+		j, err := cookiejar.New(nil)
+		if err != nil {
+			return nil, err
+		}
+		jars[name] = j
+		return j, nil
 	}
-	client := *p.client()
-	client.Jar = jar
+	seedJar := func(jar http.CookieJar, rawURL string, cookies map[string]string) {
+		if len(cookies) == 0 {
+			return
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return
+		}
+		list := make([]*http.Cookie, 0, len(cookies))
+		names := make([]string, 0, len(cookies))
+		for name := range cookies {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			list = append(list, &http.Cookie{Name: name, Value: cookies[name], Path: "/"})
+		}
+		jar.SetCookies(u, list)
+	}
 	vars := map[string]string{}
 	for i, step := range chain.Steps {
 		name := stepName(step, i)
-		req, err := substituteRequest(step.Request, vars)
+		sess, err := p.sessionFor(step.Session)
 		if err != nil {
 			exec.FailedStep = name
 			exec.Err = fmt.Errorf("step %d (%s): %v", i+1, name, err)
 			return exec
 		}
+		jar, err := getJar(step.Session)
+		if err != nil {
+			exec.Err = err
+			return exec
+		}
+		rawReq, err := substituteRequest(step.Request, vars)
+		if err != nil {
+			exec.FailedStep = name
+			exec.Err = fmt.Errorf("step %d (%s): %v", i+1, name, err)
+			return exec
+		}
+		req := rawReq
+		if sess != nil {
+			req = sess.Apply(req)
+		}
 		req = reconcileJarCookies(req, jar)
+		client := baseClient
+		client.Jar = jar
+		var gen uint64
+		if sess != nil {
+			gen = sess.authGeneration()
+		}
 		ev := Evidence{Sequence: seq, Step: name, Request: req}
 		resp, rerr := p.replayWithClient(ctx, &client, req)
+		if rerr == nil && resp.Status == http.StatusUnauthorized && sess != nil && sess.hasLogin() {
+			if aerr := sess.refreshAfter(ctx, p.client(), p.cfg.Timeout, gen); aerr != nil {
+				ev.Response = resp
+				exec.Evidence = append(exec.Evidence, ev)
+				exec.Final = resp
+				exec.FailedStep = name
+				exec.Err = fmt.Errorf("step %d (%s): relogin: %v", i+1, name, aerr)
+				return exec
+			}
+			// Replace the chain jar for this session so fresh credentials win
+			// over any stale captured or previous-response cookies.
+			if freshJar, jerr := cookiejar.New(nil); jerr == nil {
+				seedJar(freshJar, req.URL, sess.snapshotCookies())
+				jars[step.Session] = freshJar
+				jar = freshJar
+				req = sess.Apply(rawReq)
+				req = reconcileJarCookies(req, jar)
+				client = baseClient
+				client.Jar = jar
+				ev.Request = req
+				resp, rerr = p.replayWithClient(ctx, &client, req)
+			}
+		}
 		ev.Response = resp
 		exec.Evidence = append(exec.Evidence, ev)
 		exec.Final = resp
@@ -418,6 +553,16 @@ func (p *Pipeline) runChainAndCheck(ctx context.Context, chain Chain, seq string
 	exec := p.executeChain(ctx, chain, seq)
 	if exec.Err != nil {
 		return exec, false, exec.Err.Error()
+	}
+	exec.StateOutputs = make(map[string]StateResult)
+	for _, ch := range checks {
+		if ch.Kind != CheckStateContains && ch.Kind != CheckStateNotContains {
+			continue
+		}
+		if _, done := exec.StateOutputs[ch.Command]; done {
+			continue
+		}
+		exec.StateOutputs[ch.Command] = runStateCommand(ctx, p.cfg.StateRunner, ch.Command)
 	}
 	ok, detail := EvalChecks(checks, &exec, cb, cbMark)
 	return exec, ok, detail

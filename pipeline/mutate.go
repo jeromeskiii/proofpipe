@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 func cloneRequest(r Request) Request {
@@ -21,12 +24,12 @@ func splitPoint(point string) (loc, name string, err error) {
 		if point == "path" {
 			return "path", "", nil
 		}
-		return "", "", fmt.Errorf("point %q must be <query|header|body|path>[:<name>]", point)
+		return "", "", fmt.Errorf("point %q must be <query|header|cookie|body|json|path>[:<name>]", point)
 	}
 	loc = strings.ToLower(strings.TrimSpace(point[:idx]))
 	name = strings.TrimSpace(point[idx+1:])
 	switch loc {
-	case "query", "header", "body":
+	case "query", "header", "cookie", "body", "json":
 		if name == "" {
 			return "", "", fmt.Errorf("point %q is missing a parameter name", point)
 		}
@@ -69,14 +72,23 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 			out.Headers[name] = value
 		}
 		return out, nil
-	case "body":
-		ct := ""
-		for k, v := range out.Headers {
-			if strings.EqualFold(k, "content-type") {
-				ct = strings.ToLower(v)
-			}
+	case "cookie":
+		if !validCookieName(name) {
+			return Request{}, fmt.Errorf("invalid cookie name %q", name)
 		}
-		if ct != "" && !strings.Contains(ct, "application/x-www-form-urlencoded") {
+		existing := headerValue(out.Headers, "Cookie")
+		updated := setCookieHeaderValue(existing, name, value, remove)
+		if updated == "" {
+			if k := headerKey(out.Headers, "Cookie"); k != "" {
+				delete(out.Headers, k)
+			}
+		} else {
+			setHeader(out.Headers, "Cookie", updated)
+		}
+		return out, nil
+	case "body":
+		ct := headerValue(out.Headers, "Content-Type")
+		if ct != "" && !strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded") {
 			return Request{}, fmt.Errorf("body point requires application/x-www-form-urlencoded, got %q", ct)
 		}
 		vals, err := url.ParseQuery(req.Body)
@@ -89,6 +101,33 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 			vals.Set(name, value)
 		}
 		out.Body = vals.Encode()
+		return out, nil
+	case "json":
+		doc, err := parseJSONBody(req)
+		if err != nil {
+			return Request{}, err
+		}
+		tokens, err := parseJSONPathTokens(name)
+		if err != nil {
+			return Request{}, err
+		}
+		if remove {
+			if _, exists, err := getJSONPathValue(doc, tokens); err == nil && !exists {
+				return out, nil
+			}
+		}
+		updated, err := setJSONPathValue(doc, tokens, value, remove)
+		if err != nil {
+			return Request{}, err
+		}
+		data, err := json.Marshal(updated)
+		if err != nil {
+			return Request{}, fmt.Errorf("encode JSON body: %w", err)
+		}
+		out.Body = string(data)
+		if _, ok := out.Headers["Content-Type"]; !ok && headerKey(out.Headers, "Content-Type") == "" {
+			setHeader(out.Headers, "Content-Type", "application/json")
+		}
 		return out, nil
 	case "path":
 		u, err := url.Parse(req.URL)
@@ -126,6 +165,10 @@ func PointValue(req Request, point string) (value string, exists bool, err error
 			}
 		}
 		return "", false, nil
+	case "cookie":
+		existing := headerValue(req.Headers, "Cookie")
+		val, ok := cookieHeaderValue(existing, name)
+		return val, ok, nil
 	case "body":
 		vals, err := url.ParseQuery(req.Body)
 		if err != nil {
@@ -135,6 +178,21 @@ func PointValue(req Request, point string) (value string, exists bool, err error
 			return "", false, nil
 		}
 		return vals.Get(name), true, nil
+	case "json":
+		doc, err := parseJSONBody(req)
+		if err != nil {
+			return "", false, err
+		}
+		tokens, err := parseJSONPathTokens(name)
+		if err != nil {
+			return "", false, err
+		}
+		v, ok, err := getJSONPathValue(doc, tokens)
+		if err != nil || !ok {
+			return "", ok, err
+		}
+		s, err := formatJSONPointValue(v)
+		return s, true, err
 	case "path":
 		u, err := url.Parse(req.URL)
 		if err != nil {
@@ -143,6 +201,266 @@ func PointValue(req Request, point string) (value string, exists bool, err error
 		return u.Path, true, nil
 	}
 	return "", false, fmt.Errorf("unsupported point %q", point)
+}
+
+func validCookieName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		if r == '=' || r == ';' || r == ',' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func cookieHeaderValue(header, name string) (string, bool) {
+	for _, piece := range strings.Split(header, ";") {
+		p := strings.TrimSpace(piece)
+		if p == "" {
+			continue
+		}
+		n, v, ok := strings.Cut(p, "=")
+		if ok && strings.TrimSpace(n) == name {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func setCookieHeaderValue(header, name, value string, remove bool) string {
+	parts := make([]string, 0, 4)
+	replaced := false
+	for _, piece := range strings.Split(header, ";") {
+		p := strings.TrimSpace(piece)
+		if p == "" {
+			continue
+		}
+		n, _, ok := strings.Cut(p, "=")
+		if ok && strings.TrimSpace(n) == name {
+			if !remove && !replaced {
+				parts = append(parts, name+"="+value)
+				replaced = true
+			}
+			continue
+		}
+		parts = append(parts, p)
+	}
+	if !remove && !replaced {
+		parts = append(parts, name+"="+value)
+	}
+	return strings.Join(parts, "; ")
+}
+
+type jsonPathToken struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+func parseJSONPathTokens(path string) ([]jsonPathToken, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("json path is empty")
+	}
+	var tokens []jsonPathToken
+	for _, part := range strings.Split(path, ".") {
+		if part == "" {
+			continue
+		}
+		name := part
+		rest := ""
+		if i := strings.Index(part, "["); i >= 0 {
+			name = part[:i]
+			rest = part[i:]
+		}
+		if name != "" {
+			tokens = append(tokens, jsonPathToken{key: name})
+		}
+		for rest != "" {
+			if !strings.HasPrefix(rest, "[") {
+				return nil, fmt.Errorf("path %q: bad index syntax", path)
+			}
+			end := strings.Index(rest, "]")
+			if end < 0 {
+				return nil, fmt.Errorf("path %q: unclosed index", path)
+			}
+			idx, err := strconv.Atoi(rest[1:end])
+			if err != nil || idx < 0 {
+				return nil, fmt.Errorf("path %q: bad index", path)
+			}
+			tokens = append(tokens, jsonPathToken{index: idx, isIndex: true})
+			rest = rest[end+1:]
+		}
+	}
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("json path is empty")
+	}
+	return tokens, nil
+}
+
+func parseJSONBody(req Request) (any, error) {
+	ct := headerValue(req.Headers, "Content-Type")
+	if ct != "" && !strings.Contains(strings.ToLower(ct), "json") {
+		return nil, fmt.Errorf("json point requires a JSON content-type, got %q", ct)
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		return map[string]any{}, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(req.Body))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("parse JSON body: %w", err)
+	}
+	return doc, nil
+}
+
+func getJSONPathValue(root any, tokens []jsonPathToken) (any, bool, error) {
+	cur := root
+	for _, tok := range tokens {
+		if tok.isIndex {
+			arr, ok := cur.([]any)
+			if !ok {
+				return nil, false, nil
+			}
+			if tok.index < 0 || tok.index >= len(arr) {
+				return nil, false, nil
+			}
+			cur = arr[tok.index]
+			continue
+		}
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false, nil
+		}
+		next, ok := m[tok.key]
+		if !ok {
+			return nil, false, nil
+		}
+		cur = next
+	}
+	return cur, true, nil
+}
+
+func formatJSONPointValue(v any) (string, error) {
+	switch t := v.(type) {
+	case string:
+		return t, nil
+	case json.Number:
+		return t.String(), nil
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64), nil
+	case bool:
+		return strconv.FormatBool(t), nil
+	case nil:
+		return "", nil
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+}
+
+func coerceJSONPointValue(raw string, existing any) any {
+	switch existing.(type) {
+	case json.Number:
+		if n, ok := parseJSONNumber(raw); ok {
+			return n
+		}
+	case float64:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
+			return f
+		}
+	case bool:
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "true":
+			return true
+		case "false":
+			return false
+		}
+	case nil:
+		if raw == "" {
+			return nil
+		}
+	}
+	return raw
+}
+
+func parseJSONNumber(raw string) (json.Number, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !json.Valid([]byte(raw)) {
+		return "", false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return "", false
+	}
+	n, ok := v.(json.Number)
+	return n, ok
+}
+
+func setJSONPathValue(root any, tokens []jsonPathToken, raw string, remove bool) (any, error) {
+	if len(tokens) == 0 {
+		return coerceJSONPointValue(raw, root), nil
+	}
+	tok := tokens[0]
+	if tok.isIndex {
+		var arr []any
+		switch t := root.(type) {
+		case []any:
+			arr = t
+		case nil:
+			arr = []any{}
+		default:
+			return nil, fmt.Errorf("json path: expected array before index %d", tok.index)
+		}
+		for len(arr) <= tok.index {
+			arr = append(arr, nil)
+		}
+		if len(tokens) == 1 {
+			if remove {
+				arr[tok.index] = nil
+			} else {
+				arr[tok.index] = coerceJSONPointValue(raw, arr[tok.index])
+			}
+			return arr, nil
+		}
+		child, err := setJSONPathValue(arr[tok.index], tokens[1:], raw, remove)
+		if err != nil {
+			return nil, err
+		}
+		arr[tok.index] = child
+		return arr, nil
+	}
+	var m map[string]any
+	switch t := root.(type) {
+	case map[string]any:
+		m = t
+	case nil:
+		m = map[string]any{}
+	default:
+		return nil, fmt.Errorf("json path: expected object before %q", tok.key)
+	}
+	if len(tokens) == 1 {
+		if remove {
+			delete(m, tok.key)
+		} else {
+			m[tok.key] = coerceJSONPointValue(raw, m[tok.key])
+		}
+		return m, nil
+	}
+	child, err := setJSONPathValue(m[tok.key], tokens[1:], raw, remove)
+	if err != nil {
+		return nil, err
+	}
+	m[tok.key] = child
+	return m, nil
 }
 
 // controlRequest derives the negative control for one request: the same

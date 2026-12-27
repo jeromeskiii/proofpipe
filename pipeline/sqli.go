@@ -264,7 +264,7 @@ func sqliProbeChain(c Candidate, steps []Step, idx int, probes []sqliProbe) (Cha
 		if err != nil {
 			return Chain{}, err
 		}
-		st := Step{Name: p.name, Request: req}
+		st := Step{Name: p.name, Session: target.Session, Request: req}
 		if len(target.Extract) > 0 {
 			st.Extract = append([]Extract(nil), target.Extract...)
 		}

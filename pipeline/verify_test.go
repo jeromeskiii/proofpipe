@@ -43,7 +43,10 @@ func TestMutatePoint(t *testing.T) {
 	if _, ok := out.Headers["X-User"]; ok {
 		t.Fatalf("header not removed: %v", out.Headers)
 	}
-	if _, err := SetPoint(req, "cookie:x", "1", false); err == nil {
+	if _, err := SetPoint(req, "cookie:x", "1", false); err != nil {
+		t.Fatalf("cookie point: %v", err)
+	}
+	if _, err := SetPoint(req, "bogus:x", "1", false); err == nil {
 		t.Fatal("expected unsupported point error")
 	}
 }

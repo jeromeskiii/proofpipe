@@ -25,6 +25,12 @@ const (
 	CheckBodyEqualsFrom   = "body_equals_from"
 	CheckDurationDeltaGte = "duration_delta_gte"
 	CheckDurationDeltaLt  = "duration_delta_lt"
+	CheckHeaderEquals     = "header_equals"
+	CheckHeaderContains   = "header_contains"
+	CheckJSONPathEquals   = "json_path_equals"
+	CheckJSONPathContains = "json_path_contains"
+	CheckStateContains    = "state_contains"
+	CheckStateNotContains = "state_not_contains"
 )
 
 // EvalChecks returns true only if every check passes. Checks evaluate against
@@ -39,6 +45,24 @@ func EvalChecks(checks []Check, exec *chainExecution, cb *CallbackServer, cbMark
 				return false, "no response recorded"
 			}
 			return false, fmt.Sprintf("step %q has no response", ch.Step)
+		}
+		if ch.Kind == CheckStateContains || ch.Kind == CheckStateNotContains {
+			res, ok := exec.StateOutputs[ch.Command]
+			if !ok {
+				return false, fmt.Sprintf("%s requires command output for %q", ch.Kind, ch.Command)
+			}
+			if res.Err != nil {
+				return false, fmt.Sprintf("state command %q failed: %v", ch.Command, res.Err)
+			}
+			has := strings.Contains(res.Output, ch.Value)
+			if ch.Kind == CheckStateContains {
+				if !has {
+					return false, fmt.Sprintf("state output does not contain %q", ch.Value)
+				}
+			} else if has {
+				return false, fmt.Sprintf("state output contains %q", ch.Value)
+			}
+			continue
 		}
 		if isCrossStepCheck(ch.Kind) {
 			other, otherOK := exec.responseFor(ch.OtherStep)
@@ -209,6 +233,60 @@ func (c Check) Eval(resp Response, cb *CallbackServer, cbMark int) (bool, string
 	case CheckCallbackNotHit:
 		if cb != nil && cb.HitSince(cbMark, c.Value) {
 			return false, fmt.Sprintf("callback path %q was hit", c.Value)
+		}
+		return true, ""
+	case CheckHeaderEquals, CheckHeaderContains:
+		if strings.TrimSpace(c.Target) == "" {
+			return false, fmt.Sprintf("%s: target header is empty", c.Kind)
+		}
+		k := headerKey(resp.Headers, c.Target)
+		if k == "" {
+			return false, fmt.Sprintf("header %q not present", c.Target)
+		}
+		actual := resp.Headers[k]
+		if c.Kind == CheckHeaderEquals {
+			if actual != c.Value {
+				return false, fmt.Sprintf("header %q = %q, want %q", c.Target, actual, c.Value)
+			}
+			return true, ""
+		}
+		if !strings.Contains(actual, c.Value) {
+			return false, fmt.Sprintf("header %q does not contain %q", c.Target, c.Value)
+		}
+		return true, ""
+	case CheckJSONPathEquals, CheckJSONPathContains:
+		if strings.TrimSpace(c.Target) == "" {
+			return false, fmt.Sprintf("%s: target JSON path is empty", c.Kind)
+		}
+		dec := json.NewDecoder(strings.NewReader(resp.Body))
+		dec.UseNumber()
+		var doc any
+		if err := dec.Decode(&doc); err != nil {
+			return false, fmt.Sprintf("response is not JSON: %v", err)
+		}
+		tokens, err := parseJSONPathTokens(c.Target)
+		if err != nil {
+			return false, err.Error()
+		}
+		v, ok, err := getJSONPathValue(doc, tokens)
+		if err != nil {
+			return false, err.Error()
+		}
+		if !ok {
+			return false, fmt.Sprintf("json path %q not found", c.Target)
+		}
+		actual, err := formatJSONPointValue(v)
+		if err != nil {
+			return false, fmt.Sprintf("format json path %q: %v", c.Target, err)
+		}
+		if c.Kind == CheckJSONPathEquals {
+			if actual != c.Value {
+				return false, fmt.Sprintf("json path %q = %q, want %q", c.Target, actual, c.Value)
+			}
+			return true, ""
+		}
+		if !strings.Contains(actual, c.Value) {
+			return false, fmt.Sprintf("json path %q does not contain %q", c.Target, c.Value)
 		}
 		return true, ""
 	default:

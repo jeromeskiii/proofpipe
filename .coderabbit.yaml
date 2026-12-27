@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+inheritance: true
+
+reviews:
+  disable_cache: true
+  collapse_walkthrough: false
+  changed_files_summary: false
+  suggested_reviewers: false
+  estimate_code_review_effort: false
+  in_progress_fortune: false
+  poem: false
+  path_instructions:
+    - path: '**/*'
+      instructions: >
+        - Ignore minor or stylistic concerns.
+        - Restrict feedback to errors, security risks, or functionality-breaking problems.
+        - Do not post comments on code style, formatting, or non-critical
+          improvements.
+        - Keep reviews short: flag only issues that make the PR unsafe to merge.
+        - Limit review comments to 3–5 items maximum, unless additional blockers
+          exist.
+        - Group similar issues into a single comment instead of posting multiple
+          notes.
+        - Skip repetition — if a pattern repeats, mention it once at a summary
+          level only.
+        - Do not add general suggestions, focus strictly on merge-blocking
+          concerns.
+        - If there are no critical problems, respond with minimal approval
+          (e.g., 'Looks good'). Do not add additional review.
+        - Avoid line-by-line commentary unless it highlights a critical bug or security hole.
+        - Highlight only issues that could cause runtime errors, data loss, or severe
+        maintainability issues.
+        - Ignore minor optimization opportunities — focus solely on correctness and safety.
+        - Provide a top-level summary of critical blockers rather than detailed per-line notes.
+        - Comment only when the issue must be resolved before merge — otherwise remain silent.
+        - When in doubt, err on the side of fewer comments — brevity and
+          blocking issues only.
+        - Avoid posting any refactoring issues
+  auto_review:
+    auto_incremental_review: true
+  finishing_touches:
+    unit_tests:
+      enabled: false
+  pre_merge_checks:
+    title:
+      mode: 'off'
+    description:
+      mode: 'off'
+    issue_assessment:
+      mode: 'off'
+    custom_checks:
+      - name: Top Vulnerability Pattern Audit
+        mode: warning
+        instructions: Review changed code against the OWASP Top 10 for Web (2021) and API Security (2023). Flag broken access control; hardcoded secrets, weak cryptography, or unencrypted sensitive data; SQL, NoSQL, command, or expression-language injection; default credentials, verbose errors, or permissive IAM; dependencies with applicable published CVEs; weak session management or token validation; and user-controlled URLs passed to server-side requests without allowlisting. For APIs, also flag missing object-level authorization, unrestricted resource consumption without rate limits or pagination, and over-fetching of sensitive response fields. Report only evidence found in changed code and include a brief remediation in the check summary.
+      - name: Query Parameterization Enforcement
+        mode: warning
+        instructions: Review all new or modified database query construction. Fail if a query is built by concatenating or interpolating user-supplied or otherwise untrusted input directly into executable query text. Use parameterized queries or prepared statements with placeholders for external values. Do not flag composition from fixed, code-defined fragments or identifiers selected through a strict allowlist. Pass when no untrusted value can alter query structure.
+      - name: Sensitive Output Leak Prevention
+        mode: warning
+        instructions: Review all new or modified log statements and direct output writes (`logger.*`, `console.log`, `print`, `fmt.Println`, `System.out.println`, and equivalent). Fail if any log message includes passwords, secrets, or API keys; PII such as names, SSNs, dates of birth, email addresses, or phone numbers; or payment card data. Fail for any log statement using string concatenation or interpolation to build the message instead of parameterized structured logging. Fail if exceptions or stack traces are logged at INFO or WARN level (they must use ERROR or above). Fail if normal successful operations are logged at ERROR level. If sensitive data must appear in any observable output, it must be masked before logging. Pass when logs are structured, use appropriate severity levels, and contain no sensitive data in plaintext.
+      - name: New Logic Test Adequacy
+        mode: warning
+        instructions: Review the PR for new or modified source code that lacks corresponding test coverage. Flag new functions, methods, and classes that have no unit tests—especially pure functions where testing is straightforward. Flag bug fixes without a regression test that fails without the fix. Flag new error-throwing paths that have no test asserting the error is raised correctly. Flag test factories or fixtures that were not updated when the corresponding entity gained new required fields. Do not flag trivial changes (renaming, formatting, comments), generated code, or refactors fully covered by existing tests. Pass when new logic has proportionate test coverage across happy paths, error paths, and edge cases.
+      - name: Test Hygiene and Isolation
+        mode: warning
+        instructions: Review new and modified test code for structural quality. Flag tests that assert multiple unrelated behaviors in a single test case—each test should validate one specific behavior. Flag tests that create resources without a corresponding teardown, especially resources with global scope. Flag async operations or external interactions that lack explicit timeout bounds. Flag assertions that have no descriptive failure message—include a message so failures are self-explanatory without reading source code. Flag tests that duplicate logic already covered by lower-level unit tests; high-level tests should verify calls and outcomes, not re-implement algorithm assertions. Pass when tests are focused, self-cleaning, bounded, and produce clear failure messages.
+      - name: Docs-to-Code Alignment
+        mode: warning
+        instructions: When code changes make existing documentation stale—by changing CLI commands, configuration options, public API signatures, or user-facing behavior—verify that the relevant documentation files are updated in the same PR. Fail if documentation is demonstrably out of date with the code after this change merges. Pass when either no documentation is affected or all affected documentation has been updated.

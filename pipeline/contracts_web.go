@@ -39,7 +39,36 @@ func (w webContract) Plan(c Candidate, ctx PlanContext) (ProofPlan, error) {
 	if err != nil {
 		return ProofPlan{}, err
 	}
-	return applyCheckStep(c, plan), nil
+	plan = applyCheckStep(c, plan)
+	return applyStateChecks(c, plan), nil
+}
+
+func applyStateChecks(c Candidate, plan ProofPlan) ProofPlan {
+	command := strings.TrimSpace(c.Hint["state_command"])
+	if command == "" {
+		return plan
+	}
+	marker := strings.TrimSpace(c.Hint["state_marker"])
+	if marker == "" {
+		marker = c.Hint["marker"]
+	}
+	if marker == "" {
+		marker = plan.Payload
+	}
+	if marker == "" {
+		return plan
+	}
+	plan.PositiveChecks = append(plan.PositiveChecks, Check{
+		Kind:    CheckStateContains,
+		Command: command,
+		Value:   marker,
+	})
+	plan.NegativeChecks = append(plan.NegativeChecks, Check{
+		Kind:    CheckStateNotContains,
+		Command: command,
+		Value:   marker,
+	})
+	return plan
 }
 
 func applyCheckStep(c Candidate, plan ProofPlan) ProofPlan {
@@ -50,13 +79,16 @@ func applyCheckStep(c Candidate, plan ProofPlan) ProofPlan {
 	if step == "" {
 		return plan
 	}
+	isState := func(kind string) bool {
+		return kind == CheckStateContains || kind == CheckStateNotContains
+	}
 	for i := range plan.PositiveChecks {
-		if !isCrossStepCheck(plan.PositiveChecks[i].Kind) {
+		if !isCrossStepCheck(plan.PositiveChecks[i].Kind) && !isState(plan.PositiveChecks[i].Kind) {
 			plan.PositiveChecks[i].Step = step
 		}
 	}
 	for i := range plan.NegativeChecks {
-		if !isCrossStepCheck(plan.NegativeChecks[i].Kind) {
+		if !isCrossStepCheck(plan.NegativeChecks[i].Kind) && !isState(plan.NegativeChecks[i].Kind) {
 			plan.NegativeChecks[i].Step = step
 		}
 	}

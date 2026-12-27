@@ -16,13 +16,24 @@ import (
 )
 
 // Session supplies auth state for real targets: default headers, cookies, and
-// an optional login request whose Set-Cookie values are harvested once per run.
+// an optional login request or login chain whose Set-Cookie values are
+// harvested once per run. Sessions may define named profiles under sessions
+// for multi-identity proof chains.
 type Session struct {
-	Headers   map[string]string `json:"headers,omitempty"`
-	Cookies   map[string]string `json:"cookies,omitempty"`
-	UserAgent string            `json:"user_agent,omitempty"`
-	Login     *Request          `json:"login,omitempty"`
-	UpdatedAt string            `json:"updated_at,omitempty"`
+	Headers    map[string]string   `json:"headers,omitempty"`
+	Cookies    map[string]string   `json:"cookies,omitempty"`
+	UserAgent  string              `json:"user_agent,omitempty"`
+	Login      *Request            `json:"login,omitempty"`
+	LoginChain []Step              `json:"login_chain,omitempty"`
+	Sessions   map[string]*Session `json:"sessions,omitempty"`
+	UpdatedAt  string              `json:"updated_at,omitempty"`
+	// Prepared means auth was already bootstrapped (for example by an
+	// environment with a session cache). The login recipe is kept so a 401
+	// replay can re-authenticate.
+	Prepared bool `json:"-"`
+
+	mu      sync.RWMutex
+	authGen uint64
 }
 
 // LoadSession reads a session JSON file.
@@ -57,10 +68,56 @@ func (j *recordingJar) Cookies(u *url.URL) []*http.Cookie {
 	return j.base.Cookies(u)
 }
 
-// Bootstrap runs the session's login request once and merges any cookies it
-// set into the session. Safe to call when Login is nil.
+func (s *Session) hasLogin() bool {
+	return s != nil && (s.Login != nil || len(s.LoginChain) > 0)
+}
+
+func (s *Session) isPrepared() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Prepared
+}
+
+func (s *Session) authGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.authGen
+}
+
+// Bootstrap runs the session's login request or login chain and merges any
+// cookies it set into the session. Safe to call when no login is configured.
 func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout time.Duration) error {
-	if s == nil || s.Login == nil {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bootstrapLocked(ctx, client, timeout)
+}
+
+// refreshAfter re-authenticates only if the session has not already been
+// refreshed since seenGen. It is used when concurrent workers hit 401 together.
+func (s *Session) refreshAfter(ctx context.Context, client *http.Client, timeout time.Duration, seenGen uint64) error {
+	if s == nil || !s.hasLogin() {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.authGen != seenGen {
+		return nil
+	}
+	return s.bootstrapLocked(ctx, client, timeout)
+}
+
+func (s *Session) bootstrapLocked(ctx context.Context, client *http.Client, timeout time.Duration) error {
+	if s.Login == nil && len(s.LoginChain) == 0 {
+		s.Prepared = true
 		return nil
 	}
 	jar, err := cookiejar.New(nil)
@@ -71,32 +128,8 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 	c := &http.Client{}
 	if client != nil {
 		*c = *client
-	} else {
-		c = &http.Client{}
 	}
 	c.Jar = rj
-
-	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(defaultStr(s.Login.Method, http.MethodGet)), s.Login.URL, strings.NewReader(s.Login.Body))
-	if err != nil {
-		return fmt.Errorf("session login request: %w", err)
-	}
-	for k, v := range s.Headers {
-		if strings.EqualFold(k, "Host") {
-			req.Host = v
-			continue
-		}
-		req.Header.Set(k, v)
-	}
-	for k, v := range s.Login.Headers {
-		if strings.EqualFold(k, "Host") {
-			req.Host = v
-			continue
-		}
-		req.Header.Set(k, v)
-	}
-	if s.UserAgent != "" && req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", s.UserAgent)
-	}
 
 	rctx := ctx
 	var cancel context.CancelFunc
@@ -104,14 +137,15 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 		rctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	resp, err := c.Do(req.WithContext(rctx))
-	if err != nil {
-		return fmt.Errorf("session login: %w", err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("session login returned status %d", resp.StatusCode)
+
+	if len(s.LoginChain) > 0 {
+		if err := s.runLoginChainLocked(rctx, c, jar); err != nil {
+			return err
+		}
+	} else {
+		if err := s.runLoginRequestLocked(rctx, c); err != nil {
+			return err
+		}
 	}
 
 	if s.Cookies == nil {
@@ -129,14 +163,140 @@ func (s *Session) Bootstrap(ctx context.Context, client *http.Client, timeout ti
 	}
 	rj.mu.Unlock()
 	s.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	s.Prepared = true
+	s.authGen++
 	return nil
+}
+
+func (s *Session) runLoginRequestLocked(ctx context.Context, client *http.Client) error {
+	login := *s.Login
+	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(defaultStr(login.Method, http.MethodGet)), login.URL, strings.NewReader(login.Body))
+	if err != nil {
+		return fmt.Errorf("session login request: %w", err)
+	}
+	applyModelHeaders(req, s.Headers)
+	applyModelHeaders(req, login.Headers)
+	if s.UserAgent != "" && req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", s.UserAgent)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("session login: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("session login returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (s *Session) runLoginChainLocked(ctx context.Context, client *http.Client, jar http.CookieJar) error {
+	vars := map[string]string{}
+	for i, step := range s.LoginChain {
+		reqModel, err := substituteRequest(step.Request, vars)
+		if err != nil {
+			return fmt.Errorf("session login step %d: %w", i+1, err)
+		}
+		merged := cloneRequest(reqModel)
+		if merged.Headers == nil {
+			merged.Headers = map[string]string{}
+		}
+		for k, v := range s.Headers {
+			if !hasHeader(merged.Headers, k) {
+				merged.Headers[k] = v
+			}
+		}
+		if s.UserAgent != "" && !hasHeader(merged.Headers, "User-Agent") {
+			merged.Headers["User-Agent"] = s.UserAgent
+		}
+		method := strings.ToUpper(defaultStr(merged.Method, http.MethodGet))
+		hreq, err := http.NewRequestWithContext(ctx, method, merged.URL, strings.NewReader(merged.Body))
+		if err != nil {
+			return fmt.Errorf("session login step %d request: %w", i+1, err)
+		}
+		applyModelHeaders(hreq, merged.Headers)
+		if hreq.Header.Get("User-Agent") == "" {
+			hreq.Header.Set("User-Agent", "proofpipe/0.1")
+		}
+		resp, err := client.Do(hreq)
+		if err != nil {
+			return fmt.Errorf("session login step %d: %w", i+1, err)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		resp.Body.Close()
+		if rerr != nil {
+			return fmt.Errorf("session login step %d: read body: %w", i+1, rerr)
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("session login step %d returned status %d", i+1, resp.StatusCode)
+		}
+		modelResp := Response{Status: resp.StatusCode, Headers: flattenHeaders(resp.Header), Body: string(data)}
+		for _, ex := range step.Extract {
+			val, xerr := extractValue(ex, modelResp, jar, merged.URL)
+			if xerr != nil {
+				if ex.Optional {
+					continue
+				}
+				return fmt.Errorf("session login step %d extract %q: %w", i+1, ex.Name, xerr)
+			}
+			vars[ex.Name] = val
+		}
+	}
+	return nil
+}
+
+func applyModelHeaders(hreq *http.Request, headers map[string]string) {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			hreq.Host = v
+			continue
+		}
+		hreq.Header.Set(k, v)
+	}
+}
+
+func cloneSession(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	out := &Session{
+		Headers:   cloneStringMap(s.Headers),
+		Cookies:   cloneStringMap(s.Cookies),
+		UserAgent: s.UserAgent,
+		UpdatedAt: s.UpdatedAt,
+		Prepared:  s.Prepared,
+	}
+	if s.Login != nil {
+		req := cloneRequest(*s.Login)
+		out.Login = &req
+	}
+	if len(s.LoginChain) > 0 {
+		out.LoginChain = cloneSteps(s.LoginChain)
+	}
+	if len(s.Sessions) > 0 {
+		out.Sessions = make(map[string]*Session, len(s.Sessions))
+		for name, prof := range s.Sessions {
+			out.Sessions[name] = cloneSession(prof)
+		}
+	}
+	return out
+}
+
+func (s *Session) snapshotCookies() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneStringMap(s.Cookies)
 }
 
 // MergeSessions returns a copy of base with over layered on top. Either may be
 // nil.
 func MergeSessions(base, over *Session) *Session {
 	out := &Session{}
-	copyInto := func(s *Session) {
+	mergeInto := func(s *Session, layer int) {
 		if s == nil {
 			return
 		}
@@ -159,12 +319,33 @@ func MergeSessions(base, over *Session) *Session {
 			req := cloneRequest(*s.Login)
 			out.Login = &req
 		}
+		if len(s.LoginChain) > 0 {
+			out.LoginChain = cloneSteps(s.LoginChain)
+		}
+		if len(s.Sessions) > 0 {
+			if out.Sessions == nil {
+				out.Sessions = make(map[string]*Session, len(s.Sessions))
+			}
+			for name, prof := range s.Sessions {
+				if existing, ok := out.Sessions[name]; ok {
+					out.Sessions[name] = MergeSessions(existing, prof)
+				} else {
+					out.Sessions[name] = cloneSession(prof)
+				}
+			}
+		}
 		if s.UpdatedAt != "" {
 			out.UpdatedAt = s.UpdatedAt
 		}
+		if s.Prepared {
+			out.Prepared = true
+		} else if layer == 2 && (s.Login != nil || len(s.LoginChain) > 0) {
+			// An overlay with its own login recipe must be bootstrapped.
+			out.Prepared = false
+		}
 	}
-	copyInto(base)
-	copyInto(over)
+	mergeInto(base, 1)
+	mergeInto(over, 2)
 	return out
 }
 
@@ -174,6 +355,8 @@ func (s *Session) Apply(req Request) Request {
 	if s == nil {
 		return req
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := cloneRequest(req)
 	if out.Headers == nil {
 		out.Headers = map[string]string{}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -26,6 +27,7 @@ type Environment struct {
 	Cookies         map[string]string `json:"cookies,omitempty"`
 	UserAgent       string            `json:"user_agent,omitempty"`
 	Login           *Request          `json:"login,omitempty"`
+	LoginChain      []Step            `json:"login_chain,omitempty"`
 	Insecure        bool              `json:"insecure,omitempty"`
 	Proxy           string            `json:"proxy,omitempty"`
 	Timeout         string            `json:"timeout,omitempty"`
@@ -113,6 +115,9 @@ func LoadEnvironment(path string) (*Environment, error) {
 	if err := json.Unmarshal(data, &e); err != nil {
 		return nil, fmt.Errorf("parse environment: %w", err)
 	}
+	if err := e.expandSecrets(); err != nil {
+		return nil, err
+	}
 	e.Dir = absDir
 	if e.Name == "" {
 		e.Name = filepath.Base(absDir)
@@ -132,6 +137,11 @@ func LoadEnvironment(path string) (*Environment, error) {
 	if e.Login != nil && strings.HasPrefix(e.Login.URL, "/") {
 		e.Login.URL = e.BaseURL + e.Login.URL
 	}
+	for i := range e.LoginChain {
+		if strings.HasPrefix(e.LoginChain[i].Request.URL, "/") {
+			e.LoginChain[i].Request.URL = e.BaseURL + e.LoginChain[i].Request.URL
+		}
+	}
 	if strings.HasPrefix(e.HealthURL, "/") {
 		e.HealthURL = e.BaseURL + e.HealthURL
 	}
@@ -145,6 +155,86 @@ func LoadEnvironment(path string) (*Environment, error) {
 		return nil, fmt.Errorf("session_ttl: %w", err)
 	}
 	return &e, nil
+}
+
+var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func expandEnvRefs(s string) (string, error) {
+	var missing string
+	out := envRefRe.ReplaceAllStringFunc(s, func(match string) string {
+		name := match[2 : len(match)-1]
+		v, ok := os.LookupEnv(name)
+		if !ok && missing == "" {
+			missing = name
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("environment references unset variable ${%s}", missing)
+	}
+	return out, nil
+}
+
+func expandEnvMap(m map[string]string) error {
+	for k, v := range m {
+		ev, err := expandEnvRefs(v)
+		if err != nil {
+			return err
+		}
+		m[k] = ev
+	}
+	return nil
+}
+
+func expandEnvRequest(r *Request) error {
+	if r == nil {
+		return nil
+	}
+	var err error
+	if r.URL, err = expandEnvRefs(r.URL); err != nil {
+		return err
+	}
+	if r.Body, err = expandEnvRefs(r.Body); err != nil {
+		return err
+	}
+	return expandEnvMap(r.Headers)
+}
+
+func (e *Environment) expandSecrets() error {
+	for _, field := range []*string{&e.BaseURL, &e.HealthURL, &e.Proxy, &e.UserAgent, &e.CallbackBaseURL} {
+		v, err := expandEnvRefs(*field)
+		if err != nil {
+			return err
+		}
+		*field = v
+	}
+	if err := expandEnvMap(e.Headers); err != nil {
+		return err
+	}
+	if err := expandEnvMap(e.Cookies); err != nil {
+		return err
+	}
+	if err := expandEnvRequest(e.Login); err != nil {
+		return err
+	}
+	for i := range e.LoginChain {
+		if err := expandEnvRequest(&e.LoginChain[i].Request); err != nil {
+			return err
+		}
+	}
+	for _, h := range []*Hook{e.Hooks.Setup, e.Hooks.Start, e.Hooks.Snapshot, e.Hooks.Restore, e.Hooks.Teardown} {
+		if h == nil {
+			continue
+		}
+		var err error
+		if h.Dir, err = expandEnvRefs(h.Dir); err != nil {
+			return err
+		}
+		if err := expandEnvMap(h.Env); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseDur(s string, def time.Duration) (time.Duration, error) {
@@ -388,7 +478,7 @@ func (e *Environment) SaveSession(s *Session) error {
 		return nil
 	}
 	cache := Session{Cookies: cloneStringMap(s.Cookies), UpdatedAt: s.UpdatedAt}
-	data, err := json.MarshalIndent(cache, "", "  ")
+	data, err := json.MarshalIndent(&cache, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -417,6 +507,9 @@ func (e *Environment) prepareSession(ctx context.Context, allowCache bool) (*Ses
 		login.Headers = cloneStringMap(e.Login.Headers)
 		sess.Login = &login
 	}
+	if len(e.LoginChain) > 0 {
+		sess.LoginChain = cloneSteps(e.LoginChain)
+	}
 	if allowCache {
 		if cached := e.loadFreshSession(); cached != nil {
 			if sess.Cookies == nil {
@@ -426,11 +519,12 @@ func (e *Environment) prepareSession(ctx context.Context, allowCache bool) (*Ses
 				sess.Cookies[k] = v
 			}
 			sess.UpdatedAt = cached.UpdatedAt
-			sess.Login = nil
+			// Keep Login/LoginChain so a 401 replay can re-authenticate.
+			sess.Prepared = true
 			return sess, nil
 		}
 	}
-	if sess.Login != nil {
+	if sess.hasLogin() {
 		client, err := e.Client()
 		if err != nil {
 			return nil, err
@@ -446,8 +540,9 @@ func (e *Environment) prepareSession(ctx context.Context, allowCache bool) (*Ses
 		if err := e.SaveSession(sess); err != nil {
 			return nil, fmt.Errorf("save session cache: %w", err)
 		}
-		// Login is now cached; do not log in again during this run.
-		sess.Login = nil
+		// Login is now cached; keep the recipe for 401 re-login during replay.
+	} else {
+		sess.Prepared = true
 	}
 	return sess, nil
 }
@@ -571,6 +666,7 @@ func (e *Environment) ConfigFor(session *Session) (Config, error) {
 		AllowedHosts:    append([]string(nil), e.AllowedHosts...),
 		CallbackListen:  e.CallbackListen,
 		CallbackBaseURL: e.CallbackBaseURL,
+		StateRunner:     shellStateRunner(e.Dir, hookVars(e.Dir, e.Name, e.BaseURL)),
 	}
 	if e.Hooks.Restore != nil {
 		cfg.BeforeChain = func(ctx context.Context) error {
