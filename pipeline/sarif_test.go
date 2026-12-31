@@ -54,7 +54,7 @@ func TestBuildSARIF(t *testing.T) {
 	if r0.Properties["tier"] != "verified" || r0.Properties["verified"] != true {
 		t.Errorf("result 0 props = %+v", r0.Properties)
 	}
-	if len(r0.Locations) != 1 || r0.Locations[0].PhysicalLocation.ArtifactLocation.URI != "https://target.test/search?q='" {
+	if len(r0.Locations) != 1 || r0.Locations[0].PhysicalLocation.ArtifactLocation.URI != "proofpipe/search" {
 		t.Errorf("result 0 locations = %+v", r0.Locations)
 	}
 	if r0.Fingerprints["proofpipe/v1"] == "" {

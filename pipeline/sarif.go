@@ -152,10 +152,10 @@ func BuildSARIF(findings []Finding) SARIFLog {
 		if f.Tier != TierVerified && strings.TrimSpace(f.Reason) != "" {
 			message += " (" + f.Reason + ")"
 		}
-		locURI := reqURL
-		if locURI == "" {
-			locURI = "proofpipe://finding/" + url.PathEscape(f.ID)
-		}
+		// GitHub code scanning requires artifact URIs relative to the checkout
+		// (file scheme); the request URL lives in properties.url and
+		// logicalLocations instead.
+		locURI := sarifArtifactURI(reqURL, f.ID)
 		fp := sarifFingerprint(class, f.Point, method, reqURL, f.ID)
 		props := map[string]any{
 			"class":       class,
@@ -214,6 +214,20 @@ func BuildSARIF(findings []Finding) SARIFLog {
 			Results: results,
 		}},
 	}
+}
+
+// sarifArtifactURI maps a finding to a stable repo-relative artifact path so
+// code scanning accepts it. The URL itself stays in properties and logicalLocations.
+func sarifArtifactURI(rawURL, id string) string {
+	if rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil {
+			p := strings.Trim(u.Path, "/")
+			if p != "" {
+				return "proofpipe/" + p
+			}
+		}
+	}
+	return "proofpipe/" + url.PathEscape(id)
 }
 
 func sarifFindingRequest(f Finding) (method, rawURL string) {
