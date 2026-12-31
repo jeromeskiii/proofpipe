@@ -1,0 +1,74 @@
+name: Proof
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+concurrency:
+  group: proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Prove every candidate against the demo target, write findings + recipes,
+      # gate on all findings being verified, and upload SARIF to code scanning.
+      - name: Build proofpipe
+        run: go build -o "${RUNNER_TEMP}/proofpipe" ./cmd/proofpipe
+
+      - name: Prove findings
+        uses: ./
+        with:
+          input: examples/env-candidates.json
+          env: environments/demo
+          out: runs/proof
+          sarif: proofpipe.sarif
+          upload-sarif: true
+          category: proofpipe-demo
+          version: source
+          fail-on-unverified: true
+
+      # Recipes are a replayable regression suite. The demo target is deliberately
+      # vulnerable, so replay must report every proof still open (exit 3).
+      - name: Replay proofs (expect open on vulnerable demo)
+        run: |
+          set +e
+          "${RUNNER_TEMP}/proofpipe" replay \
+            --recipes environments/demo \
+            --env environments/demo \
+            --out runs/replay \
+            --fail-on-open
+          code=$?
+          set -e
+          if [ "$code" -ne 3 ]; then
+            echo "::error::expected replay to report open proofs (exit 3), got ${code}"
+            exit 1
+          fi
+          echo "replay: open proofs confirmed by regression gate"
+
+      - name: Upload proof artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proofpipe-run
+          path: |
+            runs/proof
+            runs/replay
+            proofpipe.sarif
+            environments/demo/recipes.json
+          if-no-files-found: ignore
