@@ -43,6 +43,10 @@ inputs:
     description: 'Recipe directory for verify'
     required: false
     default: ''
+  replay-recipes:
+    description: 'Recipes file or directory to replay instead of verifying (runs proofpipe replay)'
+    required: false
+    default: ''
   scope:
     description: 'Comma-separated allowed hosts'
     required: false
@@ -119,6 +123,14 @@ inputs:
     description: 'Exit with code 3 when any finding is not verified'
     required: false
     default: 'false'
+  fail-on-open:
+    description: 'With replay-recipes, exit with code 3 when any proof still reproduces'
+    required: false
+    default: 'false'
+  target:
+    description: 'With replay-recipes, rewrite stored proof URLs to this scheme://host[/path]'
+    required: false
+    default: ''
   out:
     description: 'Run output directory'
     required: false
@@ -173,6 +185,9 @@ runs:
         PP_BASE_URL: ${{ inputs.base-url }}
         PP_SESSION: ${{ inputs.session }}
         PP_RECIPES: ${{ inputs.recipes }}
+        PP_REPLAY_RECIPES: ${{ inputs.replay-recipes }}
+        PP_TARGET: ${{ inputs.target }}
+        PP_FAIL_ON_OPEN: ${{ inputs.fail-on-open }}
         PP_SCOPE: ${{ inputs.scope }}
         PP_CLASS: ${{ inputs.class }}
         PP_POINT: ${{ inputs.point }}
@@ -298,7 +313,9 @@ runs:
         fi
 
         args=()
-        if [ -n "${PP_STRIX_RUN}" ]; then
+        if [ -n "${PP_REPLAY_RECIPES}" ]; then
+          args=(replay --recipes "${PP_REPLAY_RECIPES}")
+        elif [ -n "${PP_STRIX_RUN}" ]; then
           args=(strix --run "${PP_STRIX_RUN}")
           if [ -n "${PP_HAR}" ]; then args+=(--har "${PP_HAR}"); fi
           if [ -n "${PP_CAIDO_URL}" ]; then args+=(--caido-url "${PP_CAIDO_URL}"); fi
@@ -318,6 +335,7 @@ runs:
           if [ -n "${value}" ]; then args+=("${flag}" "${value}"); fi
         }
         add_opt --env "${PP_ENV}"
+        add_opt --target "${PP_TARGET}"
         add_opt --base-url "${PP_BASE_URL}"
         add_opt --session "${PP_SESSION}"
         add_opt --scope "${PP_SCOPE}"
@@ -339,6 +357,7 @@ runs:
         if [ "${PP_INSECURE}" = "true" ]; then args+=(--insecure); fi
         if [ "${PP_NO_REDACT}" = "true" ]; then args+=(--no-redact); fi
         if [ "${PP_FAIL_ON_UNVERIFIED}" = "true" ]; then args+=(--fail-on-unverified); fi
+        if [ "${PP_FAIL_ON_OPEN}" = "true" ]; then args+=(--fail-on-open); fi
         if [ -n "${PP_EXTRA_ARGS}" ]; then
           # shellcheck disable=SC2206
           args+=(${PP_EXTRA_ARGS})
@@ -359,6 +378,7 @@ runs:
         fi
 
     - if: ${{ inputs.upload-sarif == 'true' && steps.run.outputs.sarif == 'wrote' }}
+      continue-on-error: true
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ inputs.sarif }}
