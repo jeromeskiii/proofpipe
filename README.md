@@ -426,13 +426,13 @@ jobs:
       #   caido-url: http://127.0.0.1:48080
 ```
 
-Action outputs include the SARIF file (`proofpipe.sarif` by default), with inputs for `env`, `session`, `har`, `caido-url`, worker/timeout/transport flags, and `extra-args` for anything else. By default the action downloads the latest release binary for the runner OS/architecture and verifies it against the release `checksums.txt`; pass `version: vX.Y.Z` to pin, or `version: source` to build from Go source instead.
+Action outputs include the SARIF file (`proofpipe.sarif` by default), with inputs for `env`, `session`, `har`, `caido-url`, worker/timeout/transport flags, and `extra-args` for anything else. By default the action downloads the latest release binary for the runner OS/architecture and verifies it against the release `checksums.txt`; pass `version: vX.Y.Z` to pin, or `version: source` to build from Go source instead. Release downloads use `github-token` (the caller's `github.token` by default); if the release repository is private and external to the caller repo, pass a token with read access via `github-token`.
 
 **Releases.** Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, cross-compiles `linux`/`darwin`/`windows` binaries (`amd64` + `arm64`), writes SHA-256 checksums, and creates the GitHub release. The version is injected into `proofpipe version`, SARIF tool metadata, and the MCP server info via `-ldflags`. To cut a release:
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ## Candidate input for live targets
