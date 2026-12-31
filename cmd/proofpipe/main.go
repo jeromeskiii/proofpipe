@@ -40,6 +40,10 @@ func main() {
 		err = runMetrics(os.Args[2:])
 	case "sarif":
 		err = runSarif(os.Args[2:])
+	case "setup":
+		err = runSetup(os.Args[2:])
+	case "doctor":
+		err = runDoctor(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Println("proofpipe " + pipeline.Version)
 		return
@@ -67,6 +71,8 @@ Usage:
   proofpipe import --strix strix_runs/<run> [--har captured.har] [--caido-url http://127.0.0.1:48080] --base-url https://target.test
   proofpipe strix  --run strix_runs/<run> [--har captured.har] [--caido-url http://127.0.0.1:48080] [--base-url https://target.test]
   proofpipe sarif  --input runs/verify [--out findings.sarif] [--verified-only]
+  proofpipe setup  strix [--config path] [--name proofpipe] [--binary path] [--dry-run] [--remove]
+  proofpipe doctor [--config path] [--name proofpipe] [--json]
   proofpipe mcp     # MCP server over stdio (verify_candidate, verify_candidates, replay_recipes, import_strix, list_contracts)
   proofpipe verify --input candidates.json [--env environments/demo] [--session session.json] [--fail-on-unverified]
   proofpipe replay --recipes environments/demo [--env environments/demo] [--target https://staging.test] [--fail-on-open]
@@ -89,6 +95,8 @@ Commands:
   mcp      serve proofpipe tools over MCP (stdio) for agents like Strix
   metrics  print the funnel for a finished run directory
   sarif    export findings as SARIF 2.1.0 for GitHub code scanning
+  setup    register proofpipe in an agent's MCP config (e.g. setup strix)
+  doctor   check binary, Docker, Strix CLI/config, and MCP registration
   version  print the proofpipe version
 `)
 }
