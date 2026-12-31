@@ -440,8 +440,8 @@ Action outputs include the SARIF file (`proofpipe.sarif` by default), with input
 **Releases.** Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, cross-compiles `linux`/`darwin`/`windows` binaries (`amd64` + `arm64`), writes SHA-256 checksums, and creates the GitHub release. The version is injected into `proofpipe version`, SARIF tool metadata, and the MCP server info via `-ldflags`. To cut a release:
 
 ```bash
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 ## Candidate input for live targets
