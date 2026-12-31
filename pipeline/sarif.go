@@ -14,7 +14,7 @@ import (
 
 // Version identifies proofpipe in generated artifacts such as SARIF. Release
 // builds override it with -ldflags "-X proofpipe/pipeline.Version=<version>".
-var Version = "0.3.2"
+var Version = "0.3.3"
 
 // SARIFLog is a minimal SARIF 2.1.0 document containing one proofpipe run.
 type SARIFLog struct {
