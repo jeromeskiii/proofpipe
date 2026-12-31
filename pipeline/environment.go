@@ -221,7 +221,7 @@ func (e *Environment) expandSecrets() error {
 		values = append(values, v)
 	}
 	for _, field := range []*string{&e.BaseURL, &e.HealthURL, &e.Proxy, &e.UserAgent, &e.CallbackBaseURL} {
-		v, err := expandEnvRefs(*field)
+		v, err := expandEnvRefsCollect(*field, collect)
 		if err != nil {
 			return err
 		}
@@ -252,6 +252,15 @@ func (e *Environment) expandSecrets() error {
 		if err := expandEnvMapCollect(h.Env, collect); err != nil {
 			return err
 		}
+	}
+	for _, raw := range []string{e.BaseURL, e.HealthURL, e.Proxy, e.CallbackBaseURL} {
+		collectURLSecrets(raw, collect)
+	}
+	if e.Login != nil {
+		collectURLSecrets(e.Login.URL, collect)
+	}
+	for _, step := range e.LoginChain {
+		collectURLSecrets(step.Request.URL, collect)
 	}
 	e.SecretValues = values
 	return nil
@@ -468,13 +477,23 @@ func (e *Environment) waitHealthy(ctx context.Context) error {
 	}
 }
 
+// Versioned separately from Session: older cache files mixed static and
+// harvested cookies and cannot safely supply cookie provenance.
+const sessionCacheVersion = 1
+
+type sessionCache struct {
+	Version   int               `json:"cache_version"`
+	Cookies   map[string]string `json:"cookies,omitempty"`
+	UpdatedAt string            `json:"updated_at,omitempty"`
+}
+
 func (e *Environment) loadFreshSession() *Session {
 	data, err := os.ReadFile(e.sessionPath())
 	if err != nil {
 		return nil
 	}
-	var s Session
-	if err := json.Unmarshal(data, &s); err != nil {
+	var s sessionCache
+	if err := json.Unmarshal(data, &s); err != nil || s.Version != sessionCacheVersion {
 		return nil
 	}
 	ttl, err := parseDur(e.SessionTTL, time.Hour)
@@ -488,16 +507,30 @@ func (e *Environment) loadFreshSession() *Session {
 	if time.Since(t) > ttl {
 		return nil
 	}
-	return &s
+	return &Session{
+		Cookies: cloneStringMap(s.Cookies), UpdatedAt: s.UpdatedAt,
+		harvestedCookies: cloneStringMap(s.Cookies),
+	}
 }
 
-// SaveSession persists only harvested cookies and their timestamp (never login
-// credentials) in a 0600 cache file.
+// SaveSession persists only server-issued cookies and their timestamp in a
+// versioned 0600 cache. Static headers, cookies, and login inputs are excluded;
+// harvested authentication cookies remain sensitive plaintext.
 func (e *Environment) SaveSession(s *Session) error {
 	if s == nil {
 		return nil
 	}
-	cache := Session{Cookies: cloneStringMap(s.Cookies), UpdatedAt: s.UpdatedAt}
+	s.mu.RLock()
+	cache := sessionCache{Version: sessionCacheVersion, UpdatedAt: s.UpdatedAt}
+	for name, value := range s.harvestedCookies {
+		if current, ok := s.Cookies[name]; ok && current == value {
+			if cache.Cookies == nil {
+				cache.Cookies = map[string]string{}
+			}
+			cache.Cookies[name] = value
+		}
+	}
+	s.mu.RUnlock()
 	data, err := json.MarshalIndent(&cache, "", "  ")
 	if err != nil {
 		return err
@@ -539,6 +572,7 @@ func (e *Environment) prepareSession(ctx context.Context, allowCache bool) (*Ses
 				sess.Cookies[k] = v
 			}
 			sess.UpdatedAt = cached.UpdatedAt
+			sess.harvestedCookies = cloneStringMap(cached.harvestedCookies)
 			// Keep Login/LoginChain so a 401 replay can re-authenticate.
 			sess.Prepared = true
 			return sess, nil

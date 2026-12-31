@@ -1,0 +1,343 @@
+name: 'Proofpipe Verify'
+description: 'Prove web findings with replayable PoCs, write SARIF, and upload results to GitHub code scanning.'
+author: 'proofpipe'
+
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  input:
+    description: 'Candidates JSON file for proofpipe verify'
+    required: false
+    default: ''
+  strix-run:
+    description: 'Strix run directory or vulnerabilities.json (runs proofpipe strix instead of verify)'
+    required: false
+    default: ''
+  har:
+    description: 'Captured traffic HAR joined to Strix findings'
+    required: false
+    default: ''
+  caido-url:
+    description: 'Caido instance URL for fetching Strix http_exchange_ids'
+    required: false
+    default: ''
+  caido-token:
+    description: 'Caido bearer token (optional; guest login when empty)'
+    required: false
+    default: ''
+  env:
+    description: 'Per-target environment directory'
+    required: false
+    default: ''
+  base-url:
+    description: 'Base URL for relative request targets'
+    required: false
+    default: ''
+  session:
+    description: 'Session JSON file'
+    required: false
+    default: ''
+  recipes:
+    description: 'Recipe directory for verify'
+    required: false
+    default: ''
+  scope:
+    description: 'Comma-separated allowed hosts'
+    required: false
+    default: ''
+  class:
+    description: 'Override inferred vulnerability class'
+    required: false
+    default: ''
+  point:
+    description: 'Override inferred injection point'
+    required: false
+    default: ''
+  payload:
+    description: 'hint.payload override'
+    required: false
+    default: ''
+  marker:
+    description: 'hint.marker override'
+    required: false
+    default: ''
+  other-id:
+    description: 'hint.other_id for IDOR'
+    required: false
+    default: ''
+  negative:
+    description: 'hint.negative override'
+    required: false
+    default: ''
+  technique:
+    description: 'SQLi technique: error, boolean, or time'
+    required: false
+    default: ''
+  dialect:
+    description: 'SQLi time-based dialect'
+    required: false
+    default: ''
+  delay-ms:
+    description: 'SQLi time-based sleep milliseconds'
+    required: false
+    default: ''
+  stack:
+    description: 'Tech stack label for recipes'
+    required: false
+    default: ''
+  severity:
+    description: 'Severity override for imported findings'
+    required: false
+    default: ''
+  url-substr:
+    description: 'Only import findings whose endpoint contains this'
+    required: false
+    default: ''
+  workers:
+    description: 'Parallel verifier workers'
+    required: false
+    default: ''
+  timeout:
+    description: 'Per-request timeout (Go duration, e.g. 10s)'
+    required: false
+    default: ''
+  proxy:
+    description: 'HTTP proxy URL for replays'
+    required: false
+    default: ''
+  insecure:
+    description: 'Skip TLS verification'
+    required: false
+    default: 'false'
+  no-redact:
+    description: 'Do not redact sensitive headers/secrets in stored evidence'
+    required: false
+    default: 'false'
+  fail-on-unverified:
+    description: 'Exit with code 3 when any finding is not verified'
+    required: false
+    default: 'false'
+  out:
+    description: 'Run output directory'
+    required: false
+    default: 'runs/proofpipe'
+  sarif:
+    description: 'Path to write the SARIF 2.1.0 report'
+    required: false
+    default: 'proofpipe.sarif'
+  upload-sarif:
+    description: 'Upload the SARIF report with github/codeql-action/upload-sarif'
+    required: false
+    default: 'true'
+  category:
+    description: 'SARIF category for code scanning'
+    required: false
+    default: 'proofpipe'
+  extra-args:
+    description: 'Extra arguments appended to the proofpipe command'
+    required: false
+    default: ''
+  github-token:
+    description: 'Token used to upload SARIF'
+    required: false
+    default: ${{ github.token }}
+  version:
+    description: 'proofpipe release version to download (latest, vX.Y.Z, or source to build from Go source)'
+    required: false
+    default: 'latest'
+  repository:
+    description: 'GitHub repository hosting proofpipe release assets'
+    required: false
+    default: 'jeromeskiii/proofpipe'
+
+runs:
+  using: composite
+  steps:
+    - if: ${{ inputs.version == 'source' }}
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - id: run
+      shell: bash
+      env:
+        PP_INPUT: ${{ inputs.input }}
+        PP_STRIX_RUN: ${{ inputs.strix-run }}
+        PP_HAR: ${{ inputs.har }}
+        PP_CAIDO_URL: ${{ inputs.caido-url }}
+        PP_CAIDO_TOKEN: ${{ inputs.caido-token }}
+        PP_ENV: ${{ inputs.env }}
+        PP_BASE_URL: ${{ inputs.base-url }}
+        PP_SESSION: ${{ inputs.session }}
+        PP_RECIPES: ${{ inputs.recipes }}
+        PP_SCOPE: ${{ inputs.scope }}
+        PP_CLASS: ${{ inputs.class }}
+        PP_POINT: ${{ inputs.point }}
+        PP_PAYLOAD: ${{ inputs.payload }}
+        PP_MARKER: ${{ inputs.marker }}
+        PP_OTHER_ID: ${{ inputs.other-id }}
+        PP_NEGATIVE: ${{ inputs.negative }}
+        PP_TECHNIQUE: ${{ inputs.technique }}
+        PP_DIALECT: ${{ inputs.dialect }}
+        PP_DELAY_MS: ${{ inputs.delay-ms }}
+        PP_STACK: ${{ inputs.stack }}
+        PP_SEVERITY: ${{ inputs.severity }}
+        PP_URL_SUBSTR: ${{ inputs.url-substr }}
+        PP_WORKERS: ${{ inputs.workers }}
+        PP_TIMEOUT: ${{ inputs.timeout }}
+        PP_PROXY: ${{ inputs.proxy }}
+        PP_INSECURE: ${{ inputs.insecure }}
+        PP_NO_REDACT: ${{ inputs.no-redact }}
+        PP_FAIL_ON_UNVERIFIED: ${{ inputs.fail-on-unverified }}
+        PP_OUT: ${{ inputs.out }}
+        PP_SARIF: ${{ inputs.sarif }}
+        PP_EXTRA_ARGS: ${{ inputs.extra-args }}
+        PP_VERSION: ${{ inputs.version }}
+        PP_REPOSITORY: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP}/proofpipe"
+        if [ "${PP_VERSION}" = "source" ]; then
+          (cd "${GITHUB_ACTION_PATH}" && go build -o "${BIN}" ./cmd/proofpipe)
+        else
+          repo="${PP_REPOSITORY:-jeromeskiii/proofpipe}"
+          tag="${PP_VERSION:-latest}"
+          if [ "${tag}" = "latest" ]; then
+            tag=$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+            if [ -z "${tag}" ]; then
+              echo "::error::could not resolve the latest proofpipe release for ${repo}"
+              exit 1
+            fi
+          else
+            case "${tag}" in
+              v*) ;;
+              *) tag="v${tag}" ;;
+            esac
+          fi
+          version="${tag#v}"
+          os=$(uname -s | tr '[:upper:]' '[:lower:]')
+          case "${os}" in
+            darwin) os=darwin ;;
+            linux) os=linux ;;
+            mingw*|msys*|cygwin*) os=windows ;;
+            *) echo "::error::unsupported OS: ${os}"; exit 1 ;;
+          esac
+          arch=$(uname -m)
+          case "${arch}" in
+            x86_64|amd64) arch=amd64 ;;
+            arm64|aarch64) arch=arm64 ;;
+            *) echo "::error::unsupported architecture: ${arch}"; exit 1 ;;
+          esac
+          base="https://github.com/${repo}/releases/download/${tag}"
+          if [ "${os}" = "windows" ]; then
+            asset="proofpipe_${version}_${os}_${arch}.zip"
+          else
+            asset="proofpipe_${version}_${os}_${arch}.tar.gz"
+          fi
+          tmp="${RUNNER_TEMP}/proofpipe-download"
+          rm -rf "${tmp}"
+          mkdir -p "${tmp}"
+          curl -fsSL "${base}/${asset}" -o "${tmp}/${asset}"
+          curl -fsSL "${base}/checksums.txt" -o "${tmp}/checksums.txt"
+          expected=$(awk -v f="${asset}" '$2 == f || $2 == "*"f {print $1}' "${tmp}/checksums.txt" | head -n 1)
+          if [ -z "${expected}" ]; then
+            echo "::error::checksum for ${asset} missing from release ${tag}"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "${tmp}/${asset}" | awk '{print $1}')
+          else
+            actual=$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')
+          fi
+          if [ "${actual}" != "${expected}" ]; then
+            echo "::error::checksum mismatch for ${asset}"
+            exit 1
+          fi
+          if [ "${os}" = "windows" ]; then
+            (cd "${tmp}" && unzip -q "${asset}")
+            mv "${tmp}/proofpipe.exe" "${BIN}.exe"
+            BIN="${BIN}.exe"
+          else
+            tar -xzf "${tmp}/${asset}" -C "${tmp}"
+            mv "${tmp}/proofpipe" "${BIN}"
+            chmod +x "${BIN}"
+          fi
+          echo "proofpipe ${version} (${os}/${arch})"
+        fi
+
+        args=()
+        if [ -n "${PP_STRIX_RUN}" ]; then
+          args=(strix --run "${PP_STRIX_RUN}")
+          if [ -n "${PP_HAR}" ]; then args+=(--har "${PP_HAR}"); fi
+          if [ -n "${PP_CAIDO_URL}" ]; then args+=(--caido-url "${PP_CAIDO_URL}"); fi
+          if [ -n "${PP_CAIDO_TOKEN}" ]; then args+=(--caido-token "${PP_CAIDO_TOKEN}"); fi
+        else
+          if [ -z "${PP_INPUT}" ]; then
+            echo "::error::proofpipe requires either input or strix-run"
+            exit 2
+          fi
+          args=(verify --input "${PP_INPUT}")
+          if [ -n "${PP_RECIPES}" ]; then args+=(--recipes "${PP_RECIPES}"); fi
+        fi
+
+        args+=(--out "${PP_OUT}")
+        add_opt() {
+          local flag="$1" value="${2:-}"
+          if [ -n "${value}" ]; then args+=("${flag}" "${value}"); fi
+        }
+        add_opt --env "${PP_ENV}"
+        add_opt --base-url "${PP_BASE_URL}"
+        add_opt --session "${PP_SESSION}"
+        add_opt --scope "${PP_SCOPE}"
+        add_opt --class "${PP_CLASS}"
+        add_opt --point "${PP_POINT}"
+        add_opt --payload "${PP_PAYLOAD}"
+        add_opt --marker "${PP_MARKER}"
+        add_opt --other-id "${PP_OTHER_ID}"
+        add_opt --negative "${PP_NEGATIVE}"
+        add_opt --technique "${PP_TECHNIQUE}"
+        add_opt --dialect "${PP_DIALECT}"
+        add_opt --delay-ms "${PP_DELAY_MS}"
+        add_opt --stack "${PP_STACK}"
+        add_opt --severity "${PP_SEVERITY}"
+        add_opt --url-substr "${PP_URL_SUBSTR}"
+        add_opt --workers "${PP_WORKERS}"
+        add_opt --timeout "${PP_TIMEOUT}"
+        add_opt --proxy "${PP_PROXY}"
+        if [ "${PP_INSECURE}" = "true" ]; then args+=(--insecure); fi
+        if [ "${PP_NO_REDACT}" = "true" ]; then args+=(--no-redact); fi
+        if [ "${PP_FAIL_ON_UNVERIFIED}" = "true" ]; then args+=(--fail-on-unverified); fi
+        if [ -n "${PP_EXTRA_ARGS}" ]; then
+          # shellcheck disable=SC2206
+          args+=(${PP_EXTRA_ARGS})
+        fi
+
+        set +e
+        "${BIN}" "${args[@]}"
+        code=$?
+        set -e
+        echo "exit-code=${code}" >> "${GITHUB_OUTPUT}"
+
+        if [ -f "${PP_OUT}/findings.json" ]; then
+          mkdir -p "$(dirname "${PP_SARIF}")"
+          "${BIN}" sarif --input "${PP_OUT}" --out "${PP_SARIF}"
+          echo "sarif=wrote" >> "${GITHUB_OUTPUT}"
+        else
+          echo "sarif=" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - if: ${{ inputs.upload-sarif == 'true' && steps.run.outputs.sarif == 'wrote' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif }}
+        category: ${{ inputs.category }}
+        token: ${{ inputs.github-token }}
+
+    - if: ${{ steps.run.outputs.exit-code != '0' }}
+      shell: bash
+      run: |
+        echo "::error::proofpipe exited with code ${{ steps.run.outputs.exit-code }}"
+        exit ${{ steps.run.outputs.exit-code }}

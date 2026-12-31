@@ -182,14 +182,19 @@ type Metrics struct {
 }
 
 // Recipe is a successful proof plan remembered for reuse on the same stack.
+// Candidate stores the replayable input so the proof can be re-run against a
+// new build (see Pipeline.Replay). Legacy recipes from older runs have no
+// Candidate and are reported as skipped on replay.
 type Recipe struct {
-	Class          string `json:"class"`
-	Stack          string `json:"stack"`
-	Point          string `json:"point"`
-	Payload        string `json:"payload"`
-	Steps          int    `json:"steps,omitempty"`
-	VerifiedCount  int    `json:"verified_count"`
-	LastVerifiedAt string `json:"last_verified_at"`
+	ID             string     `json:"id,omitempty"`
+	Class          string     `json:"class"`
+	Stack          string     `json:"stack"`
+	Point          string     `json:"point"`
+	Payload        string     `json:"payload"`
+	Steps          int        `json:"steps,omitempty"`
+	VerifiedCount  int        `json:"verified_count"`
+	LastVerifiedAt string     `json:"last_verified_at"`
+	Candidate      *Candidate `json:"candidate,omitempty"`
 }
 
 // RunResult is returned by Pipeline.Run.
@@ -220,9 +225,10 @@ type Config struct {
 	// StateRunner executes hint.state_command probes for server-side state
 	// assertions. Nil runs commands with sh -c in the current directory.
 	StateRunner StateRunner
-	// Secrets are additional sensitive values to mask in persisted evidence.
+	// Secrets are additional sensitive values to mask in finding output,
+	// including reasons, payloads, checks, and evidence.
 	Secrets []string
-	// NoRedact disables default evidence redaction of sensitive headers and
+	// NoRedact disables default finding redaction of sensitive headers and
 	// Secrets.
 	NoRedact bool
 	// Contracts registers additional or overriding proof contracts. Built-in

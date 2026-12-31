@@ -73,6 +73,10 @@ func (p *Pipeline) contractFor(class string) (Contract, bool) {
 // Run verifies candidates, dedupes them, and writes findings, metrics, and
 // recipes into the run directory.
 func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult, error) {
+	return p.run(ctx, candidates, true)
+}
+
+func (p *Pipeline) run(ctx context.Context, candidates []Candidate, persistRecipes bool) (*RunResult, error) {
 	if p.registerErr != nil {
 		return nil, p.registerErr
 	}
@@ -184,14 +188,24 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 
 	if !p.cfg.NoRedact {
 		for i := range findings {
-			redactFinding(&findings[i], p.cfg.Secrets)
+			// Planning can fail before evidence exists. Discover literal URL
+			// credentials from the captured inputs before sanitizing outputs.
+			requests := []Request{unique[i].Request}
+			for _, step := range unique[i].Chain {
+				requests = append(requests, step.Request)
+			}
+			redactFinding(&findings[i], p.cfg.Secrets, requests...)
 		}
 	}
 	finished := time.Now().UTC()
 	metrics := buildMetrics(runID, started, finished, candidates, unique, deduped, findings)
-	recipes, err := p.updateRecipes(outDir, findings, finished)
-	if err != nil {
-		return nil, fmt.Errorf("update recipes: %w", err)
+	var recipes []Recipe
+	if persistRecipes {
+		var err error
+		recipes, err = p.updateRecipes(outDir, findings, unique, finished)
+		if err != nil {
+			return nil, fmt.Errorf("update recipes: %w", err)
+		}
 	}
 
 	store := &Store{Dir: outDir}
@@ -199,6 +213,9 @@ func (p *Pipeline) Run(ctx context.Context, candidates []Candidate) (*RunResult,
 		return nil, err
 	}
 	if err := store.WriteJSON("metrics.json", metrics); err != nil {
+		return nil, err
+	}
+	if err := store.WriteJSON("findings.sarif", BuildSARIF(findings)); err != nil {
 		return nil, err
 	}
 
@@ -779,7 +796,7 @@ func buildMetrics(runID string, started, finished time.Time, all, unique []Candi
 	return m
 }
 
-func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time) ([]Recipe, error) {
+func (p *Pipeline) updateRecipes(outDir string, findings []Finding, candidates []Candidate, at time.Time) ([]Recipe, error) {
 	dir := p.cfg.RecipeDir
 	if dir == "" {
 		dir = outDir
@@ -794,13 +811,14 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 	}
 	idx := make(map[string]int, len(recipes))
 	for i, r := range recipes {
-		idx[recipeKey(r.Class, r.Stack, r.Point, r.Payload, r.Steps)] = i
+		idx[recipeKey(r)] = i
 	}
-	for _, f := range findings {
+	for i, f := range findings {
 		if f.Tier != TierVerified {
 			continue
 		}
 		r := Recipe{
+			ID:             f.CandidateID,
 			Class:          f.Class,
 			Stack:          f.Stack,
 			Point:          f.Point,
@@ -808,25 +826,55 @@ func (p *Pipeline) updateRecipes(outDir string, findings []Finding, at time.Time
 			Steps:          f.Steps,
 			LastVerifiedAt: at.Format(time.RFC3339),
 		}
-		k := recipeKey(r.Class, r.Stack, r.Point, r.Payload, r.Steps)
-		if i, ok := idx[k]; ok {
-			recipes[i].VerifiedCount++
-			recipes[i].LastVerifiedAt = r.LastVerifiedAt
+		if i < len(candidates) {
+			c := cloneCandidate(candidates[i])
+			r.Candidate = &c
+		}
+		k := recipeKey(r)
+		if _, ok := idx[k]; !ok {
+			// Adopt a legacy entry (no stored candidate) with the same proof key.
+			legacy := recipeKey(Recipe{Class: r.Class, Stack: r.Stack, Point: r.Point, Payload: r.Payload, Steps: r.Steps})
+			if j, ok := idx[legacy]; ok && recipes[j].Candidate == nil {
+				k = legacy
+			}
+		}
+		if j, ok := idx[k]; ok {
+			recipes[j].VerifiedCount++
+			recipes[j].LastVerifiedAt = r.LastVerifiedAt
+			recipes[j].ID = r.ID
+			recipes[j].Candidate = r.Candidate
 		} else {
 			r.VerifiedCount = 1
 			recipes = append(recipes, r)
 			idx[k] = len(recipes) - 1
 		}
 	}
-	sort.Slice(recipes, func(i, j int) bool {
-		ki := recipeKey(recipes[i].Class, recipes[i].Stack, recipes[i].Point, recipes[i].Payload, recipes[i].Steps)
-		kj := recipeKey(recipes[j].Class, recipes[j].Stack, recipes[j].Point, recipes[j].Payload, recipes[j].Steps)
-		return ki < kj
+	sort.SliceStable(recipes, func(i, j int) bool {
+		return recipeKey(recipes[i]) < recipeKey(recipes[j])
 	})
 	if err := (&Store{Dir: dir}).WriteJSON("recipes.json", recipes); err != nil {
 		return nil, err
 	}
+	// Recipes embed the original candidate request (which may carry auth
+	// headers), so keep the file owner-only.
+	_ = os.Chmod(path, 0o600)
 	return recipes, nil
+}
+
+func cloneCandidate(c Candidate) Candidate {
+	out := c
+	out.Hint = nil
+	if len(c.Hint) > 0 {
+		out.Hint = make(map[string]string, len(c.Hint))
+		for k, v := range c.Hint {
+			out.Hint[k] = v
+		}
+	}
+	out.Request = cloneRequest(c.Request)
+	if len(c.Chain) > 0 {
+		out.Chain = cloneSteps(c.Chain)
+	}
+	return out
 }
 
 func recipePayload(f Finding) string {
@@ -838,8 +886,19 @@ func recipePayload(f Finding) string {
 	return f.Payload
 }
 
-func recipeKey(class, stack, point, payload string, steps int) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d", class, stack, point, payload, steps)
+func recipeKey(r Recipe) string {
+	target := ""
+	if r.Candidate != nil {
+		steps := effectiveSteps(*r.Candidate)
+		idx, err := targetStepIndex(*r.Candidate, steps)
+		if err != nil || idx < 0 || idx >= len(steps) {
+			idx = len(steps) - 1
+		}
+		if idx >= 0 && idx < len(steps) {
+			target = steps[idx].Request.Method + " " + steps[idx].Request.URL
+		}
+	}
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", r.Class, r.Stack, r.Point, r.Payload, r.Steps, r.ID, target)
 }
 
 // Store writes JSON artifacts into a run directory.

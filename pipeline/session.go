@@ -34,6 +34,9 @@ type Session struct {
 
 	mu      sync.RWMutex
 	authGen uint64
+	// harvestedCookies tracks only server-issued values, separately from static
+	// auth inputs. It is never populated merely by loading a session file.
+	harvestedCookies map[string]string
 }
 
 // LoadSession reads a session JSON file.
@@ -151,15 +154,20 @@ func (s *Session) bootstrapLocked(ctx context.Context, client *http.Client, time
 	if s.Cookies == nil {
 		s.Cookies = map[string]string{}
 	}
+	if s.harvestedCookies == nil {
+		s.harvestedCookies = map[string]string{}
+	}
 	now := time.Now()
 	rj.mu.Lock()
 	for _, ck := range rj.seen {
 		expired := ck.MaxAge < 0 || (!ck.Expires.IsZero() && !ck.Expires.After(now))
 		if expired {
 			delete(s.Cookies, ck.Name)
+			delete(s.harvestedCookies, ck.Name)
 			continue
 		}
 		s.Cookies[ck.Name] = ck.Value
+		s.harvestedCookies[ck.Name] = ck.Value
 	}
 	rj.mu.Unlock()
 	s.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -261,11 +269,12 @@ func cloneSession(s *Session) *Session {
 		return nil
 	}
 	out := &Session{
-		Headers:   cloneStringMap(s.Headers),
-		Cookies:   cloneStringMap(s.Cookies),
-		UserAgent: s.UserAgent,
-		UpdatedAt: s.UpdatedAt,
-		Prepared:  s.Prepared,
+		Headers:          cloneStringMap(s.Headers),
+		Cookies:          cloneStringMap(s.Cookies),
+		UserAgent:        s.UserAgent,
+		UpdatedAt:        s.UpdatedAt,
+		Prepared:         s.Prepared,
+		harvestedCookies: cloneStringMap(s.harvestedCookies),
 	}
 	if s.Login != nil {
 		req := cloneRequest(*s.Login)
@@ -311,6 +320,13 @@ func MergeSessions(base, over *Session) *Session {
 		}
 		for k, v := range s.Cookies {
 			out.Cookies[k] = v
+			delete(out.harvestedCookies, k)
+			if harvested, ok := s.harvestedCookies[k]; ok && harvested == v {
+				if out.harvestedCookies == nil {
+					out.harvestedCookies = map[string]string{}
+				}
+				out.harvestedCookies[k] = v
+			}
 		}
 		if s.UserAgent != "" {
 			out.UserAgent = s.UserAgent

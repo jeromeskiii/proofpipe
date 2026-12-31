@@ -18,6 +18,131 @@ func cloneRequest(r Request) Request {
 	return out
 }
 
+// splitRawQuery cuts rawURL around its query without letting net/url
+// re-encode anything: head ends before the '?', query is the raw query text,
+// and tail starts at the fragment '#'.
+func splitRawQuery(rawURL string) (head, query, tail string) {
+	head = rawURL
+	hadQuery := false
+	if i := strings.IndexByte(head, '?'); i >= 0 {
+		head, query = rawURL[:i], rawURL[i+1:]
+		hadQuery = true
+	}
+	if i := strings.IndexByte(query, '#'); i >= 0 {
+		query, tail = query[:i], query[i:]
+	} else if !hadQuery {
+		if i := strings.IndexByte(head, '#'); i >= 0 {
+			head, tail = head[:i], head[i:]
+		}
+	}
+	return head, query, tail
+}
+
+// splicePath replaces the path of scheme://host/path... without letting
+// net/url rewrite anything else: the value is percent-encoded as a path, and
+// the authority bytes are kept as captured.
+func splicePath(head, value string) string {
+	base := head
+	if i := strings.Index(base, "://"); i >= 0 {
+		rest := base[i+3:]
+		if j := strings.IndexByte(rest, '/'); j >= 0 {
+			base = base[:i+3+j]
+		} else {
+			base = head
+		}
+	}
+	encoded := (&url.URL{Path: value}).EscapedPath()
+	if encoded != "" && !strings.HasPrefix(encoded, "/") {
+		encoded = "/" + encoded
+	}
+	return base + encoded
+}
+
+// queryEscapeForInsert escapes a decoded value for a raw query string. Spaces
+// become %20 rather than '+', which is valid whether or not the target treats
+// the query as form-encoded.
+func queryEscapeForInsert(v string) string {
+	return strings.ReplaceAll(url.QueryEscape(v), "+", "%20")
+}
+
+// splicePairs rewrites the value of the pair named name in a '&'-separated
+// string, leaving every other byte — order, separators, encodings of the other
+// pairs — untouched. The first match is replaced and later duplicates dropped,
+// mirroring url.Values.Set. With remove, matching pairs and their '&' go away.
+// value must already be escaped for its location.
+func splicePairs(pairs, name, value string, remove bool) (string, bool) {
+	if pairs == "" {
+		if remove {
+			return "", false
+		}
+		return name + "=" + value, true
+	}
+	segs := strings.Split(pairs, "&")
+	out := make([]string, 0, len(segs)+1)
+	replaced := false
+	for _, seg := range segs {
+		if seg != "" {
+			rawName := seg
+			if i := strings.IndexByte(seg, '='); i >= 0 {
+				rawName = seg[:i]
+			}
+			if pairNameMatches(rawName, name) {
+				if remove || replaced {
+					continue
+				}
+				out = append(out, name+"="+value)
+				replaced = true
+				continue
+			}
+		}
+		out = append(out, seg)
+	}
+	if !remove && !replaced {
+		out = append(out, name+"="+value)
+	}
+	return strings.Join(out, "&"), replaced
+}
+
+// pairNameMatches compares a raw pair name with a decoded one, accepting a
+// percent-encoded spelling of the same name.
+func pairNameMatches(rawName, name string) bool {
+	if rawName == name {
+		return true
+	}
+	dec, err := url.QueryUnescape(rawName)
+	return err == nil && dec == name
+}
+
+// rawPointValue returns the value of the point exactly as captured, so a
+// negative control can put the original bytes back.
+func rawPointValue(req Request, point string) (string, bool) {
+	loc, name, err := splitPoint(point)
+	if err != nil {
+		return "", false
+	}
+	switch loc {
+	case "query":
+		_, query, _ := splitRawQuery(req.URL)
+		return rawPairValue(query, name)
+	case "body":
+		if name == "" {
+			return "", false
+		}
+		return rawPairValue(req.Body, name)
+	}
+	return "", false
+}
+
+func rawPairValue(pairs, name string) (string, bool) {
+	for _, seg := range strings.Split(pairs, "&") {
+		rawName, val, ok := strings.Cut(seg, "=")
+		if ok && pairNameMatches(rawName, name) {
+			return val, true
+		}
+	}
+	return "", false
+}
+
 func splitPoint(point string) (loc, name string, err error) {
 	idx := strings.Index(point, ":")
 	if idx < 0 {
@@ -40,8 +165,16 @@ func splitPoint(point string) (loc, name string, err error) {
 }
 
 // SetPoint returns a copy of req with the injection point set to value, or
-// removed when remove is true.
+// removed when remove is true. value is a decoded value: query and form-body
+// bytes are escaped for their location, while every other byte of the request
+// is preserved as captured.
 func SetPoint(req Request, point, value string, remove bool) (Request, error) {
+	return setPointEscape(req, point, value, remove, true)
+}
+
+// setPointEscape is SetPoint with control over value escaping. Callers that pass
+// an already-captured raw value use escape=false so the bytes round-trip.
+func setPointEscape(req Request, point, value string, remove, escape bool) (Request, error) {
 	loc, name, err := splitPoint(point)
 	if err != nil {
 		return Request{}, err
@@ -53,14 +186,16 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return Request{}, fmt.Errorf("invalid request URL %q", req.URL)
 		}
-		q := u.Query()
-		if remove {
-			q.Del(name)
-		} else {
-			q.Set(name, value)
+		if escape {
+			value = queryEscapeForInsert(value)
 		}
-		u.RawQuery = q.Encode()
-		out.URL = u.String()
+		head, query, tail := splitRawQuery(req.URL)
+		newQuery, _ := splicePairs(query, name, value, remove)
+		if newQuery == "" {
+			out.URL = head + tail
+		} else {
+			out.URL = head + "?" + newQuery + tail
+		}
 		return out, nil
 	case "header":
 		for k := range out.Headers {
@@ -99,16 +234,12 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 		if ct != "" && !strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded") {
 			return Request{}, fmt.Errorf("body point requires application/x-www-form-urlencoded, got %q", ct)
 		}
-		vals, err := url.ParseQuery(req.Body)
-		if err != nil {
-			return Request{}, fmt.Errorf("parse form body: %w", err)
+		bodyValue := value
+		if escape {
+			bodyValue = url.QueryEscape(value)
 		}
-		if remove {
-			vals.Del(name)
-		} else {
-			vals.Set(name, value)
-		}
-		out.Body = vals.Encode()
+		newBody, _ := splicePairs(req.Body, name, bodyValue, remove)
+		out.Body = newBody
 		return out, nil
 	case "json":
 		doc, err := parseJSONBody(req)
@@ -139,11 +270,15 @@ func SetPoint(req Request, point, value string, remove bool) (Request, error) {
 		return out, nil
 	case "path":
 		u, err := url.Parse(req.URL)
-		if err != nil {
+		if err != nil || u.Scheme == "" || u.Host == "" {
 			return Request{}, fmt.Errorf("invalid request URL %q", req.URL)
 		}
-		u.Path = value
-		out.URL = u.String()
+		head, query, tail := splitRawQuery(req.URL)
+		out.URL = splicePath(head, value)
+		if query != "" {
+			out.URL += "?" + query
+		}
+		out.URL += tail
 		return out, nil
 	}
 	return Request{}, fmt.Errorf("unsupported point %q", point)
@@ -509,6 +644,11 @@ func controlRequest(req Request, point string, hint map[string]string) (Request,
 	}
 	if !exists || hint["negative_remove"] == "true" {
 		return SetPoint(req, point, "", true)
+	}
+	// Restore the captured bytes when we have them: re-escaping the decoded
+	// value can still differ from the original spelling (%2F vs /, + vs %20).
+	if raw, ok := rawPointValue(req, point); ok {
+		return setPointEscape(req, point, raw, false, false)
 	}
 	return SetPoint(req, point, orig, false)
 }

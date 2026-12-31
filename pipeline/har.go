@@ -11,6 +11,10 @@ import (
 type ImportOptions struct {
 	Class        string
 	Point        string
+	BaseURL      string // resolves relative endpoints (Strix import)
+	HARPath      string // captured traffic HAR joined to Strix findings
+	CaidoURL     string // Caido instance URL for fetching Strix http_exchange_ids
+	CaidoToken   string // optional Caido bearer token (guest login when empty)
 	Severity     string
 	Stack        string
 	ID           string
