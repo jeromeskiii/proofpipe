@@ -361,11 +361,20 @@ The importer reads `vulnerabilities.json`, infers the class from CWE/title/descr
 
 **2. Let Strix agents call proofpipe live over MCP.**
 
+Register the current binary in `~/.strix/mcp-servers.json` (preserving any other MCP servers) and verify your setup:
+
+```bash
+proofpipe setup strix        # add or update the entry (--dry-run to preview, --remove to delete)
+proofpipe doctor             # check binary, Docker, Strix CLI/config, and MCP registration
+```
+
+Or run the stdio server directly:
+
 ```bash
 proofpipe mcp   # stdio MCP server
 ```
 
-Add it to Strix's `~/.strix/mcp-servers.json`:
+This writes the following entry to `~/.strix/mcp-servers.json` (respects `$STRIX_MCP_CONFIG`):
 
 ```json
 [
